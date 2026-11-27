@@ -20,6 +20,7 @@ import omarelay_grok as grok
 import omarelay_ideas as ideas
 import omarelay_settings as preferences
 import omarelay_t3 as t3
+import omarelay_sonos as sonos
 
 NAV = runpy.run_path(str(ROOT / "bin/omarchy-voice-nav"))
 UI = runpy.run_path(str(ROOT / "bin/omarchy-voice-answer"))
@@ -136,6 +137,11 @@ class Workflows(unittest.TestCase):
             "previous track": ("media", "previous"), "volume up": ("media", "volume-up"),
             "turn it down please": ("media", "volume-down"), "mute": ("media", "mute"),
             "previous workspace": ("workspace-relative", "m-1"),
+            # 6. Sonos, through the Grok agent: the whole sentence goes over
+            "play Bonobo on Sonos in the kitchen": ("sonos", "play Bonobo on Sonos in the kitchen"),
+            "Sonos, turn the lounge down": ("sonos", "Sonos, turn the lounge down"),
+            "pause the sonos": ("sonos", "pause the sonos"),
+            "play my evening playlist on sonnos everywhere": ("sonos", "play my evening playlist on sonnos everywhere"),
             # OmaRelay's own windows
             "what can I say": ("guide",), "hey OmaRelay, open history": ("history",),
         }
@@ -261,10 +267,50 @@ class Workflows(unittest.TestCase):
         history.remove([failed])
         self.assertEqual([row["id"] for row in history.recent()], [first])
 
-    def test_guide_lists_the_five_things(self):
+    def test_guide_lists_the_six_things(self):
         from omarelay_guide import command_guide
-        self.assertEqual(list(command_guide()),
-                         ["Workspaces", "Apps", "Questions → Grok Bot", "Code tasks → T3", "Music", "OmaRelay"])
+        with patch.object(preferences, "missing", return_value=()):
+            self.assertEqual(list(command_guide()),
+                             ["Workspaces", "Apps", "Questions → Grok Bot", "Code tasks → T3", "Music",
+                              "Sonos → Grok agent", "OmaRelay"])
+
+    def test_sonos_is_only_sonos(self):
+        # Ordinary music still goes to Beatport and YouTube Music; "sonar" is not Sonos.
+        interpret = NAV["interpret"]
+        self.assertEqual(interpret("play nu disco top 100")[0], "music-play")
+        self.assertEqual(interpret("what is sonar?")[0], "ask")
+
+    def test_sonos_run_allows_only_the_sonos_tools(self):
+        command = sonos.command("play Bonobo in the kitchen")
+        self.assertEqual(command[:2], ["grok", "-p"])
+        self.assertIn("play Bonobo in the kitchen", command[2])
+        self.assertEqual(command[command.index("--allow") + 1], "MCPTool(sonos__*)")
+        denied = {command[i + 1] for i, word in enumerate(command) if word == "--deny"}
+        self.assertTrue({"Bash", "Edit", "Write", "WebFetch", "WebSearch"} <= denied)
+        self.assertNotIn("--yolo", command)
+        self.assertNotIn("--always-approve", command)
+
+    def test_sonos_start_hands_off_in_the_background(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text('[mcp_servers.sonos]\nurl = "https://mcp.ws.sonos.com/mcp"\nenabled = true\n')
+            with patch.object(sonos, "GROK_CONFIG", config), \
+                    patch.object(sonos.shutil, "which", return_value="/usr/bin/grok"), \
+                    patch.object(sonos.subprocess, "Popen") as popen:
+                self.assertEqual(sonos.start("play jazz on sonos", 7), "Asking Sonos…")
+            args = popen.call_args[0][0]
+            self.assertEqual(args[-3:], ["run", "7", "play jazz on sonos"])
+            self.assertTrue(popen.call_args[1]["start_new_session"])
+            config.write_text('[mcp_servers.sonos]\nurl = "https://mcp.ws.sonos.com/mcp"\nenabled = false\n')
+            with patch.object(sonos, "GROK_CONFIG", config), \
+                    patch.object(sonos.shutil, "which", return_value="/usr/bin/grok"):
+                with self.assertRaises(sonos.SonosError):
+                    sonos.start("play jazz on sonos", 7)
+
+    def test_sonos_reply_is_one_plain_line(self):
+        self.assertEqual(sonos.reply("Looking up rooms…\n\n**Playing Bonobo in the Kitchen**\n"),
+                         "Playing Bonobo in the Kitchen")
+        self.assertEqual(sonos.reply(""), "")
 
     def test_music_goes_to_afterlight(self):
         calls = []
@@ -376,7 +422,7 @@ elif args[:2] == ["thread", "send"]:
         self.assertEqual([idea["completed"] for idea in state["ideas"]], [False, True])
         self.assertEqual(state["openIdeas"], 1)
         self.assertEqual(set(state["features"]),
-                         {"voice", "capture_overlay", "workspaces", "apps", "questions", "tasks", "music"})
+                         {"voice", "capture_overlay", "workspaces", "apps", "questions", "tasks", "music", "sonos"})
         self.assertEqual(state["grok"], {"running": False})
         self.assertNotIn("chat", state)
         self.assertEqual([target["key"] for target in state["ideaTargets"]], ["omarelay", "afterlight"])

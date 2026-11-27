@@ -35,6 +35,7 @@ import omarelay_settings as preferences
 import omarelay_ideas as ideas
 import omarelay_grok as grok
 import omarelay_t3 as t3
+import omarelay_sonos as sonos
 import omarchy_request_history as history
 
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
@@ -106,7 +107,7 @@ _MEDIA = {
 }
 MEDIA_PHRASES = {phrase: action for action, phrases in _MEDIA.items() for phrase in phrases}
 # Requests that show their result on screen anyway stay quiet; these get an OSD.
-LOUD_ACTIONS = {"ask", "open-grok", "task", "t3-send", "t3-agents"}
+LOUD_ACTIONS = {"ask", "open-grok", "task", "t3-send", "t3-agents", "sonos"}
 # These show their own popup, so typed requests don't add OmaRelay's on top.
 OWN_OSD = {"media", "music-play", "music-like"}
 
@@ -225,6 +226,9 @@ def interpret(transcript):
         return ("history",)
     if cleaned in {"settings", "omarelay settings", "open omarelay settings", "show omarelay settings"}:
         return ("settings",)
+    # Anything with "Sonos" in it goes to the Grok agent, which works out the rest.
+    if sonos.mentions(raw):
+        return ("sonos", raw)
     if (media := MEDIA_PHRASES.get(re.sub(r"\s+(?:please|now)$", "", cleaned))):
         return ("media", media)
     if match := MUSIC_PLAY.match(raw):
@@ -567,6 +571,12 @@ def execute(intent, request_id=None):
     if action == "music-play":
         require_feature("music")
         return afterlight("beatport", "say", args[0])
+    if action == "sonos":
+        require_feature("sonos")
+        try:
+            return sonos.start(args[0], request_id)
+        except sonos.SonosError as error:
+            raise VoiceError(str(error)) from None
     if action == "media":
         require_feature("music")
         return media_control(args[0])
@@ -577,7 +587,7 @@ def execute(intent, request_id=None):
     raise VoiceError("OmaRelay can't do that")
 
 
-RECORDED = {"ask", "task", "t3-send"}
+RECORDED = {"ask", "task", "t3-send", "sonos"}
 
 
 def run_request(text, source, attempt=None):

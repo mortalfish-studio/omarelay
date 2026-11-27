@@ -1,4 +1,4 @@
-"""What OmaRelay understands: the five things it does, with example phrases."""
+"""What OmaRelay understands: the six things it does, with example phrases."""
 import omarelay_settings as preferences
 
 
@@ -44,6 +44,12 @@ def command_guide():
             ("Play Daft Punk on YouTube Music", "An artist, song, album or playlist; anything that isn’t a Beatport chart or playlist goes to YouTube Music."),
             ("Like this track", "Heart the playing track and add it to <3."),
             ("Pause · Next track · Volume up", "Control whatever is playing, Beatport or YouTube."),
+        ]
+    if available("sonos"):
+        guide["Sonos → Grok agent"] = [
+            ("Play Bonobo on Sonos in the kitchen", "Say “Sonos” and the Grok agent finds it and plays it in that room."),
+            ("Sonos, turn the lounge down", "Volume, pause, skip, line-in."),
+            ("Play my evening playlist on Sonos everywhere", "Grouping: “everywhere”, or “add the kitchen”."),
         ]
     guide["OmaRelay"] = [
         ("Hold Super+Alt+V", "Speak, then release to run it."),

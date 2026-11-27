@@ -1,12 +1,13 @@
 # OmaRelay
 
-OmaRelay runs voice and typed requests on Omarchy. It does five things:
+OmaRelay runs voice and typed requests on Omarchy. It does six things:
 
 1. **Switch workspace**, by number or by name: term 1, web 2, code 3, chat 4, video 5, music 6 (“go to code”).
 2. **Open an app**, or switch to it if it is already open (“open Spotify”).
 3. **Ask Grok Bot**: questions go straight into the Grok Bot app, which answers in its own window.
 4. **Send a code task to T3 Code**: into a named project (“start a thread in Projects: …”, “in Afterlight, …”), or into T3’s General project when none is named (“code task: …”).
 5. **Play music**: a Beatport genre’s Top 100 or one of your playlists by name (“play nu disco top 100”, “play my heart playlist”), or any artist, song, album or playlist on YouTube Music (“play Daft Punk on YouTube Music”), or “like this track” to add the playing track to <3. “Pause”, “next track” and “volume up” control whatever is playing. Needs [Baseline](https://github.com/mortalfish-studio/baseline)'s `afterlight` tool and its Beatport add-on.
+6. **Sonos**: say “Sonos” anywhere in a request (“play Bonobo on Sonos in the kitchen”, “Sonos, turn the lounge down”) and the Grok agent (the `grok` command line) works out what and where, and plays it on your Sonos speakers in the background. Needs a Sonos S2 system and the Sonos MCP signed in to Grok (below).
 
 Recent requests and ideas also show in the Relay tab of the Baseline bar panel.
 
@@ -20,7 +21,7 @@ cd ~/Projects/omarelay
 python install.py
 ```
 
-The installer runs as your user and adds a shell service that shows the listening indicator. Open **OmaRelay** from the app launcher, press Super+Alt+T, or use Baseline’s Relay tab. **Settings** turns each of the five on or off and shows any missing tools.
+The installer runs as your user and adds a shell service that shows the listening indicator. Open **OmaRelay** from the app launcher, press Super+Alt+T, or use Baseline’s Relay tab. **Settings** turns each of the six on or off and shows any missing tools.
 
 ### Optional keyboard shortcuts
 
@@ -40,6 +41,20 @@ Hold **Super+Alt+V** to speak and release to run the request. Press **Super+Alt+
 OmaRelay opens `grokbot://app/v1/prompt?text=…`, which puts the question in Grok Bot’s message box (starting the app if needed), then focuses Grok Bot with `hyprctl dispatch 'hl.dsp.focus({ window = "address:…" })'` and presses Enter with `wtype`. Messages over 1,000 characters, or with line breaks, are pasted from the clipboard instead. If Grok Bot can’t be focused, the message stays in its box unsent. Grok Bot keeps its own conversation and notifications, so OmaRelay only records that the question was sent.
 
 Plain questions (“What is…?”, or anything ending in “?”) and “ask/chat/follow up/and also/new chat …” go to Grok Bot, as do “Ask Claude …” and “Ask Codex …”. “Open chat” brings Grok Bot forward.
+
+## Sonos through the Grok agent
+
+Sonos's official MCP server ([Sonos 27mcp](https://support.sonos.com/en/article/control-your-sonos-system-with-ai-using-sonos-27mcp), early access, S2 only) lets an agent play music from your services, set volume, group rooms and switch to line-in. OmaRelay hands it requests through the Grok agent's command line.
+
+Set up once:
+
+```sh
+omarchy install ai cli grok          # if `grok` isn't installed
+grok mcp add --transport http sonos https://mcp.ws.sonos.com/mcp
+grok                                 # then /mcps, pick sonos, press i, sign in to Sonos in the browser
+```
+
+Then any request containing “Sonos” (or a near spelling, as dictation sometimes writes it) runs `grok -p` in the background from `~/.local/state/omarelay/sonos`, with a short brief and your words. Only the Sonos tools are allowed (`--allow "MCPTool(sonos__*)"`); the shell, file edits and the web are refused, and nothing is auto-approved beyond that. You see “Asking Sonos…”, then a Baseline notification with the agent's one-line reply (“Playing Bonobo in the Kitchen and Lounge”), and the request lands in History. No room named: the agent uses whatever is playing. Your Sonos sign-in stays in Grok (`~/.grok/mcp_credentials.json`); OmaRelay never sees it. Turn it off in Settings → Sonos.
 
 ## Code tasks in T3 Code
 
