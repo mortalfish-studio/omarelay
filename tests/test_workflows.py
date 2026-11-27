@@ -145,6 +145,27 @@ class Workflows(unittest.TestCase):
             "Continue this in the quiet room on Sonos.": ("sonos-send", "quiet room"),
             "move the music to the lounge sonos": ("sonos-send", "lounge"),
             "play my evening playlist on sonnos everywhere": ("sonos", "play my evening playlist on sonnos everywhere"),
+            # 7. the Deck (Baseline's set), worked out here, no agent
+            "open the deck": ("deck-open",), "Show the Deck.": ("deck-open",),
+            "pause the deck": ("deck", ["pause"]), "next on the deck": ("deck", ["next"]),
+            "skip the deck song": ("deck", ["next"]), "resume the deck": ("deck", ["play"]),
+            "deck, fill it up": ("deck", ["fill"]), "undo the deck": ("deck", ["undo"]),
+            "play the deck in the kitchen": ("deck-room", "kitchen"),
+            "move the deck to the quiet room on Sonos": ("deck-room", "quiet room"),
+            "play the deck on the laptop": ("deck", ["where", "laptop"]),
+            "play the deck everywhere": ("deck", ["everywhere"]),
+            "build a two hour set for a rooftop party at sunset": ("deck", ["build", "120", "a rooftop party at sunset"]),
+            "make me a set for dinner with friends for 45 minutes": ("deck", ["build", "45", "dinner with friends"]),
+            "build a playlist for a halloween party": ("deck", ["build", "60", "a halloween party"]),
+            "shape the deck by tempo": ("deck", ["shape", "tempo"]), "sort the set by key": ("deck", ["shape", "harmonic"]),
+            "shape the deck as a party arc": ("deck", ["shape", "arc"]),
+            "save tonight as Friday": ("deck", ["save", "Friday", "--all"]),
+            "save what's been played": ("deck", ["save", "Played", "--played"]),
+            "save the deck as Warm up": ("deck", ["save", "Warm up", "--next"]),
+            "sleep in 30 minutes": ("deck", ["sleep", "30"]), "stop the music after this song": ("deck", ["sleep", "song"]),
+            "set a sleep timer for an hour": ("deck", ["sleep", "60"]), "cancel the sleep timer": ("deck", ["sleep", "off"]),
+            "turn on auto DJ": ("deck", ["autodj", "on"]), "auto-DJ off": ("deck", ["autodj", "off"]),
+            "crossfade on": ("deck", ["crossfade", "on"]),
             # OmaRelay's own windows
             "what can I say": ("guide",), "hey OmaRelay, open history": ("history",),
         }
@@ -274,8 +295,27 @@ class Workflows(unittest.TestCase):
         from omarelay_guide import command_guide
         with patch.object(preferences, "missing", return_value=()):
             self.assertEqual(list(command_guide()),
-                             ["Workspaces", "Apps", "Questions → Grok Bot", "Code tasks → T3", "Music",
+                             ["Workspaces", "Apps", "Questions → Grok Bot", "Code tasks → T3", "Music", "The Deck",
                               "Sonos → Grok agent", "OmaRelay"])
+
+    def test_deck_phrases_become_afterlight_commands(self):
+        import omarelay_deck as deck
+        rooms = [{"id": "RINCON_1", "name": "Kitchen"}, {"id": "RINCON_2", "name": "Kitchen TV"},
+                 {"id": "RINCON_3", "name": "Quiet Room"}]
+        self.assertEqual(deck.room_id("kitchen", rooms)["id"], "RINCON_1")      # the closer name, not Kitchen TV
+        self.assertEqual(deck.room_id("the quiet room", rooms)["id"], "RINCON_3")
+        with self.assertRaises(deck.DeckError):
+            deck.room_id("garage", rooms)
+        started = []
+        fake = SimpleNamespace(stdout=json.dumps({"rooms": rooms}))
+        with patch.object(deck.subprocess, "Popen", lambda args, **_: started.append(args)), \
+             patch.object(deck.subprocess, "run", lambda *a, **k: fake), patch.object(deck, "tool", lambda: "afterlight"):
+            self.assertEqual(deck.run(("deck-room", "kitchen")), "Deck playing in Kitchen")
+            self.assertEqual(deck.run(("deck", ["sleep", "30"])), "Sleep timer set")
+        self.assertEqual(started, [["afterlight", "deck", "where", "RINCON_1"], ["afterlight", "deck", "sleep", "30"]])
+        for phrase in ("play the music", "pause", "play daft punk", "what's the set list for glastonbury"):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(deck.interpret(phrase))
 
     def test_sonos_is_only_sonos(self):
         # Ordinary music still goes to Beatport and YouTube Music; "sonar" is not Sonos.

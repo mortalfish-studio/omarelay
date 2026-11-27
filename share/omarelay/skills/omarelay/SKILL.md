@@ -50,6 +50,19 @@ Only clearly code-shaped requests go to T3; a plain question goes to Grok Bot. A
 
 Charts and playlists start in the open Beatport window, so you stay where you are. This uses the Baseline bar’s `afterlight` tool and its Beatport add-on.
 
+## The Deck
+
+Baseline's Deck (the set of songs on workspace 7) by plain phrases, worked out on the spot without an agent. Say “deck” (or “set”):
+
+- “Open the deck” pops it up.
+- “Play the deck” · “Pause the deck” · “Next on the deck” · “Back on the deck” · “Undo the deck” · “Shuffle the deck” · “Fill the deck” (Grok adds five that fit).
+- Where it plays: “Play the deck in the kitchen”, “Move the deck to the quiet room”, “Play the deck everywhere”, “Play the deck on the laptop”.
+- “Build a two hour set for a rooftop party at sunset” (or “make me a set for dinner with friends for 45 minutes”): Grok builds it in the background; an hour when no length is said.
+- “Shape the deck by tempo” (also energy, key, a party arc, smooth).
+- “Save tonight as Friday” (the whole night), “Save what's been played”, “Save the deck as Warm up” (what's to come).
+- “Sleep in 30 minutes”, “Stop the music after this song”, “Cancel the sleep timer”.
+- “Turn on auto DJ” / “Auto DJ off”, “Crossfade on” (Sonos).
+
 ## History, Settings, and What can I say?
 
 Questions, code tasks and anything that failed are listed in **History** (“Open history”). Search it, open a task’s thread in T3, edit and run a request again, or remove it. **Settings** turns each of the five on or off and names Grok Bot. “What can I say?” lists example phrases. In an OmaRelay window, **Alt+1** to **Alt+4** switch between Type a request, History, Settings and What can I say?

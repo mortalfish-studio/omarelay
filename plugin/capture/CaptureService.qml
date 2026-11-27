@@ -74,8 +74,9 @@ Item {
       id: surface
       screen: root.captureScreen
       visible: true
+      // Where Baseline's music popup sits: near the top, in the middle.
       anchors.top: true
-      margins.top: Style.bar.sizeHorizontal + Style.space(8)
+      margins.top: Style.space(40)
       implicitWidth: indicator.implicitWidth
       implicitHeight: indicator.implicitHeight
       color: "transparent"
@@ -92,7 +93,9 @@ Item {
         title: strings.t(phase === "listening" ? "capture.listening" : "capture.transcribing")
         instruction: phase === "listening" ? strings.t("capture.release") : ""
         opacity: surface.backingWindowVisible ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+        scale: surface.backingWindowVisible ? 1 : 0.97
+        Behavior on opacity { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
       }
     }
   }

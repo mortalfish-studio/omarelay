@@ -35,6 +35,7 @@ import omarelay_settings as preferences
 import omarelay_ideas as ideas
 import omarelay_grok as grok
 import omarelay_t3 as t3
+import omarelay_deck as deck
 import omarelay_sonos as sonos
 import omarchy_request_history as history
 
@@ -232,6 +233,10 @@ def interpret(transcript):
         return ("history",)
     if cleaned in {"settings", "omarelay settings", "open omarelay settings", "show omarelay settings"}:
         return ("settings",)
+    # The Deck (Baseline's set): plain phrases, before Sonos, so "play the deck
+    # in the kitchen" moves the set rather than asking the Grok agent.
+    if said := deck.interpret(raw):
+        return said
     if match := SONOS_SEND.match(raw):
         return ("sonos-send", match["room"].strip())
     # Anything else with "Sonos" in it goes to the Grok agent, which works out the rest.
@@ -595,6 +600,12 @@ def execute(intent, request_id=None):
         except OSError:
             raise VoiceError("Sending to Sonos needs afterlight (the Baseline bar's tool)") from None
         return f"Sending to {args[0][:40]}…"
+    if action in {"deck", "deck-open", "deck-room"}:
+        require_feature("music")
+        try:
+            return deck.run((action, *args))
+        except deck.DeckError as error:
+            raise VoiceError(str(error)) from None
     if action == "media":
         require_feature("music")
         return media_control(args[0])

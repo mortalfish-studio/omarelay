@@ -47,6 +47,13 @@ def command_guide():
             ("Like this track", "Heart the playing track and add it to <3."),
             ("Pause · Next track · Volume up", "Control whatever is playing, Beatport or YouTube."),
         ]
+        guide["The Deck"] = [
+            ("Open the deck · Pause the deck · Next on the deck", "Baseline’s set of songs, on workspace 7."),
+            ("Play the deck in the kitchen", "Moves the set to a Sonos room (or “everywhere”, “on the laptop”)."),
+            ("Build a two hour set for a rooftop party", "Grok builds it in the background and it lands in the Deck."),
+            ("Shape the deck by tempo · Turn on auto DJ", "Also energy or key; Auto-DJ keeps the night going."),
+            ("Save tonight as Friday · Sleep in 30 minutes", "Keep the night as a set; stop the music later."),
+        ]
     if available("sonos"):
         guide["Sonos → Grok agent"] = [
             ("Play Bonobo on Sonos in the kitchen", "Say “Sonos” and the Grok agent finds it and plays it in that room."),
