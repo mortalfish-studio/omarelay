@@ -41,7 +41,8 @@ def command_guide():
         guide["Music"] = [
             ("Play nu disco top 100", "A genre’s Top 100 starts in the open Beatport window; you stay where you are."),
             ("Play my heart playlist", "Your Beatport playlists by name: “<3” is “heart” or “favourites”."),
-            ("Play Daft Punk on YouTube Music", "An artist, song, album or playlist; anything that isn’t a Beatport chart or playlist goes to YouTube Music."),
+            ("Play Daft Punk on YouTube Music", "An artist, song, album or playlist; anything that isn’t a Beatport chart or playlist goes to YouTube Music, or Apple Music if you picked that in Baseline’s Player tab."),
+            ("Play Rumours on Apple Music", "The same, on Apple Music: a song plays within its album, an artist plays their top songs."),
             ("Like this track", "Heart the playing track and add it to <3."),
             ("Pause · Next track · Volume up", "Control whatever is playing, Beatport or YouTube."),
         ]

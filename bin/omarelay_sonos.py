@@ -6,6 +6,7 @@ Setup, once: `grok mcp add --transport http sonos https://mcp.ws.sonos.com/mcp`,
 then in `grok`, `/mcps`, pick sonos and press `i` to sign in to your Sonos
 account (S2 systems). The sign-in stays in Grok; OmaRelay never sees it."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -21,13 +22,18 @@ GROK_CONFIG = Path(os.environ.get("GROK_HOME") or Path.home() / ".grok") / "conf
 # A folder of its own, so Grok's remembered answers for these runs stay here.
 WORKDIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarelay/sonos"
 TIMEOUT = 150
+# The room names Baseline last read from the speakers (afterlight sonos rooms);
+# refreshed in the background when over a day old, so new or renamed rooms
+# reach Grok without it having to look them up every time.
+ROOMS = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "afterlight/sonos.json"
+ROOMS_AGE = 86400
 # "Sonos", and the ways dictation tends to spell it.
 SAID = re.compile(r"\b(?:son+o'?s|sono's|sonoss)\b", re.I)
 
 BRIEF = """You control the user's Sonos speakers with the {server} tools, and nothing else.
 
 Their request, as they said it: «{request}»
-
+{rooms}
 - Work out the room or rooms from their words (rooms may be said loosely: "the lounge", "kitchen", "everywhere"). Look up the real room names first.
 - No room named: use the room or group that's playing now; if nothing is playing, use the room played most recently.
 - "Play X": find X in their Sonos favourites, playlists or music services and start it there.
@@ -51,16 +57,37 @@ def configured():
     return isinstance(entry, dict) and entry.get("enabled", True) is not False
 
 
+def room_names(now=None):
+    """The Sonos rooms Baseline knows, refreshing its list if it's stale."""
+    import time
+    try:
+        known = json.loads(ROOMS.read_text())
+    except (OSError, ValueError):
+        known = {}
+    names = [str(n)[:40] for n in known.get("rooms", []) if isinstance(n, str)][:40] if isinstance(known, dict) else []
+    updated = known.get("updated", 0) if isinstance(known, dict) else 0
+    if (now or time.time()) - (updated if isinstance(updated, (int, float)) else 0) > ROOMS_AGE:
+        tool = shutil.which("afterlight") or str(Path.home() / ".local/bin/afterlight")
+        try:
+            subprocess.Popen([tool, "sonos", "rooms"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+    return names
+
+
 def mentions(text):
     return bool(SAID.search(text))
 
 
 def command(request):
     """The grok run: headless, Sonos tools allowed, shell, files and web refused."""
-    prompt = BRIEF.format(server=SERVER, request=request.replace("»", "")[:600])
+    names = room_names()
+    rooms = (f"Their rooms (from the speakers, may be out of date): {', '.join(names)}.\n" if names else "")
+    prompt = BRIEF.format(server=SERVER, request=request.replace("»", "")[:600], rooms=rooms)
     return ["grok", "-p", prompt, "--allow", f"MCPTool({SERVER}__*)",
             "--deny", "Bash", "--deny", "Edit", "--deny", "Write", "--deny", "WebFetch", "--deny", "WebSearch",
-            "--max-turns", "12", "--no-auto-update"]
+            "--max-turns", "24", "--no-auto-update"]
 
 
 def start(request, request_id):
@@ -82,7 +109,18 @@ def reply(output):
     return line[:120]
 
 
-def notify(headline, detail):
+def notify(headline, detail, failed=False):
+    """In Baseline's music popup (top of the screen) when Baseline is there,
+    else as a notification."""
+    tool = shutil.which("afterlight") or str(Path.home() / ".local/bin/afterlight")
+    if Path(tool).exists():
+        try:
+            if subprocess.run([tool, "toast", headline, detail, "󰀦" if failed else "󰜟"], timeout=5,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         subprocess.run(["omarchy-notification-send", "--app-name", "Baseline", headline, detail],
                        timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -105,7 +143,7 @@ def run(request_id, request):
         failed, answer = True, "Sonos took too long to answer"
     except OSError:
         failed, answer = True, "Couldn't start the Grok agent"
-    notify("Sonos" if not failed else "Sonos didn't play", answer)
+    notify("Sonos" if not failed else "Sonos didn't play", answer, failed)
     if request_id:
         history.finish(int(request_id), "Failed" if failed else "Done by Grok", answer, agent="grok-sonos")
 

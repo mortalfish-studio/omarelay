@@ -141,6 +141,9 @@ class Workflows(unittest.TestCase):
             "play Bonobo on Sonos in the kitchen": ("sonos", "play Bonobo on Sonos in the kitchen"),
             "Sonos, turn the lounge down": ("sonos", "Sonos, turn the lounge down"),
             "pause the sonos": ("sonos", "pause the sonos"),
+            "send this to the kitchen": ("sonos-send", "kitchen"),
+            "Continue this in the quiet room on Sonos.": ("sonos-send", "quiet room"),
+            "move the music to the lounge sonos": ("sonos-send", "lounge"),
             "play my evening playlist on sonnos everywhere": ("sonos", "play my evening playlist on sonnos everywhere"),
             # OmaRelay's own windows
             "what can I say": ("guide",), "hey OmaRelay, open history": ("history",),

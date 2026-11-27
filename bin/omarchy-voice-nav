@@ -86,6 +86,12 @@ CODE_TASK = re.compile(
     r"(?:script|program|function|class|cli|command[\s-]line tool|module|unit tests?|test suite|regex|"
     r"bash one[\s-]liner|dockerfile|makefile)\b", re.I)
 # Music: Beatport charts and playlists by name, through afterlight (the Baseline bar's tool).
+# "Send this to the kitchen": the laptop's song carries on in a Sonos room
+# (Baseline finds it on Apple Music there, from the same second).
+SONOS_SEND = re.compile(
+    r"^(?:please\s+)?(?:send|move|take|continue|carry on with|play)\s+(?:this|it|the music|this song|this track|the song"
+    r"|what'?s playing|what i'?m listening to)\s+(?:to|in|on|into|over to)\s+(?:the\s+)?(?P<room>[\w' -]+?)"
+    r"(?:\s+(?:on\s+(?:the\s+)?)?(?:son+o'?s|sono's|sonoss)(?:\s+speakers?)?)?(?:\s+please)?[.!]?$", re.I)
 MUSIC_PLAY = re.compile(r"^(?:play|put on|start playing|listen to)\s+(?P<what>\S.*?)[.!]?$", re.I)
 MUSIC_LIKE = re.compile(
     r"^(?:like|heart|love|save)\s+(?:this|that|it|this track|this song|that track|that song|the track|the song"
@@ -107,7 +113,7 @@ _MEDIA = {
 }
 MEDIA_PHRASES = {phrase: action for action, phrases in _MEDIA.items() for phrase in phrases}
 # Requests that show their result on screen anyway stay quiet; these get an OSD.
-LOUD_ACTIONS = {"ask", "open-grok", "task", "t3-send", "t3-agents", "sonos"}
+LOUD_ACTIONS = {"ask", "open-grok", "task", "t3-send", "t3-agents", "sonos", "sonos-send"}
 # These show their own popup, so typed requests don't add OmaRelay's on top.
 OWN_OSD = {"media", "music-play", "music-like"}
 
@@ -226,7 +232,9 @@ def interpret(transcript):
         return ("history",)
     if cleaned in {"settings", "omarelay settings", "open omarelay settings", "show omarelay settings"}:
         return ("settings",)
-    # Anything with "Sonos" in it goes to the Grok agent, which works out the rest.
+    if match := SONOS_SEND.match(raw):
+        return ("sonos-send", match["room"].strip())
+    # Anything else with "Sonos" in it goes to the Grok agent, which works out the rest.
     if sonos.mentions(raw):
         return ("sonos", raw)
     if (media := MEDIA_PHRASES.get(re.sub(r"\s+(?:please|now)$", "", cleaned))):
@@ -577,6 +585,16 @@ def execute(intent, request_id=None):
             return sonos.start(args[0], request_id)
         except sonos.SonosError as error:
             raise VoiceError(str(error)) from None
+    if action == "sonos-send":
+        require_feature("sonos")
+        tool = shutil.which("afterlight") or str(Path.home() / ".local/bin/afterlight")
+        try:
+            # Takes as long as Grok does; Baseline says how it went.
+            subprocess.Popen([tool, "sonos", "send", args[0]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            raise VoiceError("Sending to Sonos needs afterlight (the Baseline bar's tool)") from None
+        return f"Sending to {args[0][:40]}…"
     if action == "media":
         require_feature("music")
         return media_control(args[0])

@@ -14,8 +14,8 @@ FEATURES = {
     "apps": ("Apps", "Open an app, or switch to it if it is already open.", ()),
     "questions": ("Questions to Grok Bot", "Send questions straight into the Grok Bot app.", ("xdg-open", "wtype")),
     "tasks": ("Code tasks to T3", "Start a T3 Code thread in a named project, or in General.", ()),
-    "music": ("Music", "Play Beatport charts and playlists, or anything on YouTube Music, heart the playing track, pause, skip and change the volume.", ()),
-    "sonos": ("Sonos", "Say \u201cSonos\u201d and the Grok agent plays it, changes the volume or groups rooms on your Sonos speakers, in the background. Needs the Sonos MCP signed in to Grok: grok, /mcps, sonos, i.", ("grok",)),
+    "music": ("Music", "Play Beatport charts and playlists, or anything on YouTube Music or Apple Music, heart the playing track, pause, skip and change the volume.", ()),
+    "sonos": ("Sonos", "Say \u201cSonos\u201d and the Grok agent plays it, changes the volume or groups rooms on your Sonos speakers, in the background. “Send this to the kitchen” carries the laptop’s song on there. Needs the Sonos MCP signed in to Grok: grok, /mcps, sonos, i.", ("grok",)),
 }
 # Names you can say for Grok Bot besides "Grok": "Ask Alex, …".
 ASSISTANTS = {"grok": ("Grok Bot", "Answers questions in its own window.")}
