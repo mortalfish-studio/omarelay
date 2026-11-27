@@ -43,6 +43,7 @@ def command_guide():
             ("Play my heart playlist", "Your Beatport playlists by name: “<3” is “heart” or “favourites”."),
             ("Play Daft Punk on YouTube Music", "An artist, song, album or playlist; anything that isn’t a Beatport chart or playlist goes to YouTube Music, or Apple Music if you picked that in Baseline’s Player tab."),
             ("Play Rumours on Apple Music", "The same, on Apple Music: a song plays within its album, an artist plays their top songs."),
+            ("Play something for a sunset dinner", "No clear match plays nothing: Baseline's Player tab opens with the closest ones and Grok's ideas."),
             ("Like this track", "Heart the playing track and add it to <3."),
             ("Pause · Next track · Volume up", "Control whatever is playing, Beatport or YouTube."),
         ]
