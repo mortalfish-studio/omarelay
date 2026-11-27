@@ -1,0 +1,952 @@
+#!/usr/bin/env python3
+"""OmaRelay: say or type a request and it does one of five things.
+
+1. Switch workspace: "workspace 3", "go to code", "music".
+2. Open or switch to an app: "open Firefox", "Spotify".
+3. Send a question to Grok Bot: "what is swap memory?", "ask Grok …".
+4. Send a code task to T3 Code: "start a thread in Projects: …", "in Afterlight, …",
+   or "code task: …" for the General project.
+5. Music: "play nu disco top 100", "play my heart playlist", "like this track" (Beatport);
+   "pause", "next track", "volume up" (any player).
+
+Voice uses Superwhisper (hold Super+Alt+V); Super+Alt+T opens the typed prompt.
+"""
+import argparse
+import array
+from difflib import SequenceMatcher
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+sys.dont_write_bytecode = True
+import omarelay_settings as preferences
+import omarelay_ideas as ideas
+import omarelay_grok as grok
+import omarelay_t3 as t3
+import omarchy_request_history as history
+
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+ANSWER_TOOL = Path(__file__).with_name("omarchy-voice-answer")
+STATUS = RUNTIME / "omarchy-voice-nav.status"
+ATTEMPT = RUNTIME / "omarchy-voice-nav.attempt"
+CONTROL = RUNTIME / "omarchy-voice-nav.control"
+LOCK = RUNTIME / "omarchy-voice-nav.lock"
+
+# The user's fixed workspaces. Apps are pinned to them by Hyprland window rules.
+WORKSPACES = {"term": 1, "web": 2, "code": 3, "chat": 4, "video": 5, "music": 6}
+WORKSPACE_ALIASES = {"terminal workspace": "term", "videos": "video", "coding": "code"}
+NUMBERS = {word: index for index, word in enumerate(
+    "zero one two three four five six seven eight nine ten".split())}
+ALIASES = {
+    "claude": "claude code", "code x": "codex", "outlook": "microsoft outlook", "email": "microsoft outlook",
+    "mail": "microsoft outlook", "files": "folio", "file manager": "folio", "web browser": "browser",
+    "grok": "grok bot", "grock": "grok bot", "groq": "grok bot", "grokbot": "grok bot", "t3": "t3 code",
+}
+
+FILLER = r"(?:(?:hey(?:\s+oma\s*relay|\s+omarchy)?|oma\s*relay|please|could you|can you|would you)\b[\s,.:!?-]*)*"
+GO = r"(?:switch over to|switch to|take me to|go back to|go to|jump to|move to|show me|show)\s+"
+OPEN = r"(?:open up|open|launch|start|run|bring up|focus on|focus)\s+"
+QUESTION = re.compile(
+    r"^(?:what(?:'s|’s)?|how|why|when|where|who|whose|which|whom|"
+    r"do|does|did|is|are|am|was|were|can|could|should|would|will|has|have|"
+    r"tell me|explain|summarize|summarise|define|compare|translate|recommend|suggest)\b", re.I,
+)
+GROK_NAMES = r"(?:gr(?:ok|oq|ock)(?:[\s-]*bot)?|grot[\s-]*bot|claude(?:\s+code)?|codex|code[\s-]*x)"
+ASK_PREFIX = re.compile(
+    r"^(?:ask(?:\s+a)?(?:\s+(?:new\s+)?question)?(?:\s+about)?|question|chat(?:\s+about)?|new\s+chat|new\s+question"
+    r"|follow[\s-]+up(?:\s+(?:on|with))?|and\s+also|also\s+ask)\b[\s,:.!?–—-]*", re.I)
+# Code tasks. Only clearly code-shaped phrasing goes to T3; plain questions go to Grok Bot.
+TASK_PREFIX = re.compile(
+    r"^(?:(?:a\s+|new\s+)?(?:code|coding|dev|development|programming)\s+(?:task|job)\b"
+    r"|(?:start|open|create|begin)\s+(?:a\s+)?(?:new\s+)?(?:t3\s+)?(?:thread|task)\b"
+    # A bare "task" or "T3" needs a colon or a project, so "task manager" and "T3 Code" open apps.
+    r"|(?:new\s+)?task(?=\s*[:,;]|\s+(?:in|for|on)\s)|(?:t3|t 3|tea three)(?:\s+code)?(?=\s*[:,;]|\s+(?:in|for|on)\s))",
+    re.I)
+TASK_PROJECT = re.compile(
+    r"^\s+(?:in|for|on)\s+(?:(?:the|my)\s+)?(?:project\s+)?(?P<project>[^,:;]+?)(?:\s+project)?"
+    r"(?:\s*[:,;]\s*|\s+to\s+)(?P<task>\S.*)", re.I | re.S)
+IN_PROJECT = re.compile(
+    r"^(?:in|on|over in)\s+(?:(?:the|my)\s+)?(?:project\s+)?(?P<project>[^,:;]{2,40}?)(?:\s+project)?"
+    r"\s*[,:;]\s*(?P<task>\S.*)", re.I | re.S)
+CODE_TASK = re.compile(
+    r"^(?:write|build|create|make|code|scaffold)\s+(?:me\s+)?(?:a|an|some)\s+(?:[\w+#.-]+\s+){0,3}"
+    r"(?:script|program|function|class|cli|command[\s-]line tool|module|unit tests?|test suite|regex|"
+    r"bash one[\s-]liner|dockerfile|makefile)\b", re.I)
+# Music: Beatport charts and playlists by name, through afterlight (the Baseline bar's tool).
+MUSIC_PLAY = re.compile(r"^(?:play|put on|start playing|listen to)\s+(?P<what>\S.*?)[.!]?$", re.I)
+MUSIC_LIKE = re.compile(
+    r"^(?:like|heart|love|save)\s+(?:this|that|it|this track|this song|that track|that song|the track|the song"
+    r"|the current track|what(?:'s|’s| is) playing)[.!]?$", re.I)
+# Playback and volume for whatever is playing (Omarchy's media service, like the media keys).
+_MEDIA = {
+    "pause": ("pause", "pause music", "pause the music", "pause it", "pause playback", "stop the music",
+              "stop music", "stop playing", "hold the music"),
+    "play": ("play", "resume", "unpause", "play music", "resume music", "resume the music", "resume playback",
+             "carry on playing", "keep playing"),
+    "next": ("next", "next track", "next song", "skip", "skip it", "skip this", "skip track", "skip this track",
+             "skip song", "skip this song", "play the next track", "play the next song"),
+    "previous": ("previous track", "previous song", "last track", "last song", "back a track", "go back a track",
+                 "play the last track", "play the previous track"),
+    "volume-up": ("volume up", "louder", "turn it up", "turn up the volume", "turn the volume up", "raise the volume"),
+    "volume-down": ("volume down", "quieter", "softer", "turn it down", "turn down the volume",
+                    "turn the volume down", "lower the volume"),
+    "mute": ("mute", "unmute", "mute the music", "unmute the music", "mute sound", "unmute sound"),
+}
+MEDIA_PHRASES = {phrase: action for action, phrases in _MEDIA.items() for phrase in phrases}
+# Requests that show their result on screen anyway stay quiet; these get an OSD.
+LOUD_ACTIONS = {"ask", "open-grok", "task", "t3-send", "t3-agents"}
+# These show their own popup, so typed requests don't add OmaRelay's on top.
+OWN_OSD = {"media", "music-play", "music-like"}
+
+
+class VoiceError(Exception):
+    pass
+
+
+def normalized(value):
+    return " ".join(re.findall(r"[^\W_]+", value.casefold()))
+
+
+def strip_punctuation(text):
+    return text.strip().lstrip(" \t\r\n,.:!?;–—-").strip()
+
+
+# ------------------------------------------------------------------ grammar
+
+def workspace_slot(words):
+    """The workspace a spoken name or number means, or None."""
+    words = WORKSPACE_ALIASES.get(words, words)
+    words = re.sub(r"^(?:the\s+)?(?:workspace|desktop)\s+(?:number\s+)?|\s+(?:workspace|desktop)$", "", words)
+    if words in WORKSPACES:
+        return WORKSPACES[words]
+    if words.isdecimal() or words in NUMBERS:
+        slot = int(words) if words.isdecimal() else NUMBERS[words]
+        if not 1 <= slot <= 10:
+            raise VoiceError("Workspace numbers run from one to ten")
+        return slot
+    return None
+
+
+def custom_names():
+    return [re.escape(name) for name in preferences.assistant_names().values()]
+
+
+def ask_intent(raw):
+    names = "|".join([GROK_NAMES, *custom_names()])
+    named = re.match(rf"^(?:ask|tell|chat with|talk to|message)\s+(?:{names})\b(?:[\s-]*bot)?", raw, re.I)
+    if named:
+        prompt = strip_punctuation(raw[named.end():])
+        return ("ask", prompt) if prompt else ("open-grok",)
+    if normalized(raw) in {"open chat", "open the chat", "open my chat", "new chat", "ask", "ask a question"}:
+        return ("open-grok",)
+    plain = ASK_PREFIX.match(raw)
+    if plain and not re.match(r"^ask\s+t3\b", raw, re.I):
+        prompt = strip_punctuation(raw[plain.end():])
+        if prompt:  # a bare "chat" is the chat workspace
+            return ("ask", prompt)
+    return None
+
+
+# Checkouts OmaRelay knows even before T3 has them as projects.
+CHECKOUTS = {"omarelay": "omarelay", "oma relay": "omarelay", "afterlight": "afterlight",
+             "afterlight 2049": "afterlight", "baseline": "afterlight"}
+
+
+def known_project(name):
+    if normalized(name) in CHECKOUTS:
+        return True
+    try:
+        return bool(t3.match_project(name))
+    except t3.T3Error:
+        return False
+
+
+def resolve_project(name):
+    """The T3 project a spoken name means; None means General."""
+    if not name:
+        return t3.general_project()
+    if normalized(name) in {"general", "general project", "scratch"}:
+        return t3.general_project()
+    try:
+        return t3.match_project(name)
+    except t3.T3Error:
+        if normalized(name) in CHECKOUTS:
+            return idea_project(CHECKOUTS[normalized(name)])
+        raise
+
+
+def task_intent(raw):
+    """("task", project or None, task) for code tasks, or None."""
+    started = t3.interpret(raw)
+    if started:
+        return ("task", started[1], started[2]) if started[0] == "t3-start" else started
+    prefix = TASK_PREFIX.match(raw)
+    if prefix:
+        rest = raw[prefix.end():]
+        named = TASK_PROJECT.match(rest)
+        if named and not re.match(r"^\s+(?:in|for|on)\s+(?:a|an)\s", rest, re.I):
+            return ("task", named["project"].strip(' "'), named["task"].strip())
+        task = re.sub(r"^\s*(?:[:,;.–—-]\s*|to\s+)?", "", rest).strip()
+        if not task:
+            raise VoiceError("Say the task after “code task”.")
+        return ("task", None, task)
+    scoped = IN_PROJECT.match(raw)
+    if scoped and known_project(scoped["project"]):
+        return ("task", scoped["project"].strip(' "'), scoped["task"].strip())
+    if CODE_TASK.match(raw):
+        return ("task", None, raw)
+    return None
+
+
+def interpret(transcript):
+    raw = re.sub(r"^" + FILLER, "", transcript.strip(), flags=re.I).strip()
+    if len(raw) > 3000:
+        raise VoiceError("That request is too long")
+    cleaned = normalized(raw)
+    if not cleaned:
+        raise VoiceError("No command heard")
+    if cleaned in {"what can i say", "what commands can i say", "help", "omarelay help", "command guide",
+                   "show command guide", "open omarelay help"}:
+        return ("guide",)
+    if cleaned in {"history", "open history", "show history", "request history", "omarelay history",
+                   "open omarelay history", "show omarelay history", "show my request history"}:
+        return ("history",)
+    if cleaned in {"settings", "omarelay settings", "open omarelay settings", "show omarelay settings"}:
+        return ("settings",)
+    if (media := MEDIA_PHRASES.get(re.sub(r"\s+(?:please|now)$", "", cleaned))):
+        return ("media", media)
+    if match := MUSIC_PLAY.match(raw):
+        return ("music-play", match["what"].strip())
+    if MUSIC_LIKE.match(raw):
+        return ("music-like",)
+    if intent := task_intent(raw):
+        return intent
+    if intent := ask_intent(raw):
+        return intent
+
+    words = cleaned
+    went = re.match(r"^" + GO + r"(?:(?:the|my)\s+)?", words)
+    opened = None if went else re.match(r"^" + OPEN + r"(?:(?:the|my|a)\s+)?", words)
+    target = words[(went or opened).end():] if (went or opened) else words
+    target = re.sub(r"(?:\s+(?:app|please|for me|now))+$", "", target).strip()
+    if target in {"next workspace", "previous workspace", "last workspace"} or words == "go back":
+        return ("workspace-relative", {"next workspace": "m+1", "previous workspace": "m-1"}.get(
+            target, "previous_per_monitor"))
+    if not opened:
+        slot = workspace_slot(target)
+        if slot is not None:
+            return ("workspace", slot)
+    elif re.match(r"(?:workspace|desktop)\s", target):
+        slot = workspace_slot(target)
+        if slot is not None:
+            return ("workspace", slot)
+    if not (went or opened) and (QUESTION.match(raw) or raw.endswith("?")):
+        return ("ask", raw)
+    # A sentence, not a name: five or more words, or a comma or full stop inside it.
+    if not (went or opened) and (len(target.split()) >= 5 or re.search(r"[,;.!]", raw.rstrip(".!"))):
+        return ("ask", raw)
+    if not target:
+        raise VoiceError("Say which app or workspace")
+    return ("app", ALIASES.get(target, target))
+
+
+# ------------------------------------------------------------------ desktop
+
+def hypr_json(topic):
+    result = subprocess.run(["hyprctl", "-j", topic], capture_output=True, text=True, timeout=3, check=True)
+    return json.loads(result.stdout)
+
+
+def dispatch(expression):
+    result = subprocess.run(["hyprctl", "dispatch", expression], capture_output=True, text=True, timeout=3, check=True)
+    if result.stdout.strip() != "ok":
+        raise VoiceError("Hyprland could not complete that action")
+
+
+def focus(client):
+    target = f'window = "address:{client["address"]}"'
+    if client.get("workspace", {}).get("name") == "special:minimized":
+        workspace = int(hypr_json("activeworkspace")["id"])
+        if workspace > 0:
+            dispatch(f'hl.dsp.window.move({{ workspace = "{workspace}", {target} }})')
+    dispatch(f"hl.dsp.focus({{ {target} }})")
+
+
+def clients():
+    available = [item for item in hypr_json("clients")
+                 if item.get("mapped", True) and re.fullmatch(r"0x[0-9a-fA-F]+", item.get("address", ""))]
+    return sorted(available, key=lambda item: item.get("focusHistoryID", 100_000))
+
+
+def class_keys(client):
+    values = (client.get("class", ""), client.get("initialClass", ""))
+    return {normalized(value) for value in values if value}
+
+
+def app_classes(app):
+    ids = [app.get_id().removesuffix(".desktop"), app.get_startup_wm_class()]
+    # A web app can have a long per-site window class. Its browser executable
+    # is shared with other apps and must not be treated as its identity.
+    if not ids[1]:
+        ids.append(Path(app.get_executable()).name)
+    return {normalized(value) for value in ids if value}
+
+
+def score(query, candidate):
+    if query == candidate:
+        return 100
+    if re.search(r"\b" + re.escape(query) + r"\b", candidate):
+        return 88 if candidate.startswith(query) else 81
+    if len(query) >= 4 and candidate:
+        ratio = SequenceMatcher(None, query.replace(" ", ""), candidate.replace(" ", "")).ratio()
+        if ratio >= 0.84:
+            return round(ratio * 80)
+    return 0
+
+
+def installed_apps():
+    from gi.repository import Gio, GioUnix
+
+    return [app for app in Gio.AppInfo.get_all()
+            if isinstance(app, GioUnix.DesktopAppInfo) and app.get_id() and app.should_show()]
+
+
+def best_windows(query, windows):
+    best, matches = 0, []
+    for item in windows:
+        title_scores = [score(query, normalized(item.get(key, ""))) for key in ("title", "initialTitle")]
+        identity_scores = [score(query, identity) for identity in class_keys(item)]
+        rank = max([*title_scores, *identity_scores])
+        if rank > best:
+            best, matches = rank, [item]
+        elif rank and rank == best:
+            matches.append(item)
+    return best, matches
+
+
+def only_one(candidates):
+    distinct = {}
+    for app, client in candidates:
+        distinct.setdefault(client["address"] if client else app.get_id(), (app, client))
+    options = list(distinct.values())
+    if len(options) > 1:
+        names = [(app.get_display_name() if app else (client or {}).get("title", "a window"))[:30]
+                 for app, client in options[:3]]
+        raise VoiceError("Several apps match: " + ", ".join(names) + ". Say the full name")
+    return options[0]
+
+
+def desktop_target(query, windows):
+    """The (app, window) a spoken name means. Either may be None, not both."""
+    from gi.repository import Gio, GioUnix
+
+    if query == "browser":
+        default = subprocess.run(["omarchy-cmd-default-browser"], capture_output=True, text=True, timeout=2)
+        desktop_id = default.stdout.strip()
+        app = GioUnix.DesktopAppInfo.new(desktop_id) if default.returncode == 0 and desktop_id else None
+        if app is None:
+            app = Gio.AppInfo.get_default_for_uri_scheme("https")
+        own_windows = [client for client in windows if app and app_classes(app) & class_keys(client)]
+        return app, own_windows[0] if own_windows else None
+    exact = []
+    candidates = []
+    assigned = set()
+    for app in installed_apps():
+        identities = app_classes(app)
+        display_name = normalized(app.get_display_name())
+        matching = [item for item in windows if identities & class_keys(item)]
+        assigned.update(item["address"] for item in matching)
+        score_app = max(score(query, name) for name in [display_name, *identities])
+        if score_app == 100:
+            exact.append((app, matching[0] if matching else None))
+            continue
+        descriptions = [app.get_generic_name() or "", *(app.get_keywords() or [])]
+        score_app = max(score_app, max(score(query, normalized(label)) for label in descriptions) * 0.75)
+        score_window, matched_windows = best_windows(query, matching)
+        rank = max(score_app, score_window)
+        if rank:
+            preferred = matched_windows if score_window > score_app else matching[:1]
+            candidates.extend((rank, app, client) for client in (preferred or [None]))
+    if exact:
+        return only_one([candidate for candidate in exact if candidate[1] is not None] or exact)
+    remaining = [item for item in windows if item["address"] not in assigned]
+    score_window, matched_windows = best_windows(query, remaining)
+    if score_window:
+        candidates.extend((score_window, None, client) for client in matched_windows)
+    candidates.sort(key=lambda item: (item[0], item[2] is not None), reverse=True)
+    if not candidates:
+        raise VoiceError("No app matches that. Say its full name, or start with “ask” for Grok Bot")
+    top = candidates[0]
+    return only_one([(app, client) for rank, app, client in candidates
+                     if rank == top[0] and bool(client) == bool(top[2])])
+
+
+def open_app(app, client):
+    if client is not None:
+        focus(client)
+        return "Switched to " + (app.get_display_name() if app else "window")
+    if app is None:
+        raise VoiceError("No matching app")
+    if not app.launch([], None):
+        raise VoiceError("The app could not be opened")
+    return "Opened " + app.get_display_name()
+
+
+def switch_workspace(slot):
+    # Omarchy's per-monitor helper: slot 3 is the third workspace on this monitor.
+    dispatch(f"o.workspaces.focus({int(slot)})")
+    name = next((key for key, value in WORKSPACES.items() if value == slot), None)
+    return f"Workspace {slot}" + (f" · {name}" if name else "")
+
+
+# ------------------------------------------------------------------ actions
+
+def require_feature(key):
+    label = preferences.FEATURES[key][0]
+    if not preferences.enabled(key):
+        raise VoiceError(f"{label} is turned off in OmaRelay Settings")
+    if preferences.missing(key):
+        raise VoiceError(f"{label} is unavailable. Open OmaRelay Settings for setup")
+
+
+def ask_grok(question, request_id):
+    """Send a question to Grok Bot; it answers in its own window."""
+    try:
+        result = grok.send(question)
+    except grok.GrokError as error:
+        raise VoiceError(str(error)) from None
+    history.finish(request_id, "Sent to Grok Bot", "Grok Bot answers in its own window", agent="grok")
+    return result
+
+
+def start_task(project_name, task, request_id):
+    """Start a T3 thread in the named project, or in General when none is named."""
+    if not task.strip():
+        raise VoiceError("Say what the agent should do.")
+    try:
+        project = resolve_project(project_name)
+        thread = t3.start_thread(project, task)
+    except t3.T3Error as error:
+        raise VoiceError(str(error)) from None
+    name = "General" if project is None or project["id"] == t3.GENERAL_ID else project["name"]
+    history.finish(request_id, "Started in T3", f"T3 thread in {name}", agent="t3", thread=thread or None)
+    t3.reveal(thread)
+    return f"Started a T3 task in {name}"
+
+
+def run_t3(action, args, request_id):
+    try:
+        if action == "t3-agents":
+            try:
+                subprocess.run(["omarchy-shell", "mortalfish.baseline", "openTab", "agents"], timeout=3,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                return "Showing T3 agents"
+            except (OSError, subprocess.SubprocessError):
+                t3.reveal()
+                return "Opened T3 Code"
+        name, task = args[0], args[1].strip()
+        if not task:
+            raise VoiceError("Say what to tell the thread after its name.")
+        thread = t3.match_thread(name)
+        t3.send(thread, task)
+    except t3.T3Error as error:
+        raise VoiceError(str(error)) from None
+    history.finish(request_id, "Sent to T3", f"Sent to {thread['title'][:60]}", agent="t3", thread=thread["id"])
+    t3.reveal(thread["id"])
+    return f"Sent to {thread['title'][:60]}"
+
+
+def afterlight(*args):
+    """Run the Baseline bar's afterlight tool; it shows its own OSD."""
+    tool = shutil.which("afterlight") or str(Path.home() / ".local/bin/afterlight")
+    try:
+        result = subprocess.run([tool, *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise VoiceError("Music needs afterlight (the Baseline bar's tool)") from None
+    if result.returncode:
+        raise VoiceError((result.stderr.strip().splitlines() or ["That didn't work"])[-1][:120])
+    return result.stdout.strip().splitlines()[-1][:120] if result.stdout.strip() else "Done"
+
+
+def media_status():
+    try:
+        result = subprocess.run(["omarchy-shell", "media", "status"], capture_output=True, text=True, timeout=5,
+                                stdin=subprocess.DEVNULL)
+        status = json.loads(result.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    return status if isinstance(status, dict) else {}
+
+
+def media_osd(action):
+    icon = {"next": "media-next", "previous": "media-previous", "pause": "media-pause",   # names Omarchy's OSD knows
+            "play": "media-play"}[action]
+    subprocess.Popen(["omarchy-osd", "-i", icon, "-m", {"next": "Next track", "previous": "Previous track",
+                      "pause": "Paused", "play": "Playing"}[action], "-d", "1200"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def media_control(action):
+    """Pause, play, skip or change the volume, whatever is playing."""
+    if action in {"play", "pause", "next", "previous"}:
+        # Through afterlight's browser add-on first: it knows which tab you
+        # were listening to (Beatport, YouTube Music, YouTube), where the
+        # system's media keys go to whichever tab Chrome last picked. With
+        # nothing to resume, play starts the last thing you picked again.
+        try:
+            said = afterlight("media", action)
+            # "Restarted": it started the last pick again and showed what.
+            if said != "Restarted":
+                media_osd(action)
+            return said
+        except VoiceError:
+            if action == "play" and not media_status().get("canTogglePlaying"):
+                raise
+    if action.startswith("volume-") or action == "mute":
+        command = ["omarchy-audio-output-volume", {"volume-up": "raise", "volume-down": "lower"}.get(action, "mute-toggle")]
+    else:
+        command = ["omarchy-shell", "media", {"play": "play", "pause": "pause", "next": "next",
+                                              "previous": "previous"}[action]]
+    try:
+        subprocess.run(command, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise VoiceError("Couldn't reach the media player") from None
+    if action in {"next", "previous", "pause", "play"}:  # the volume command shows its own
+        media_osd(action)
+    return {"next": "Next track", "previous": "Previous track", "pause": "Paused", "play": "Playing",
+            "volume-up": "Volume up", "volume-down": "Volume down", "mute": "Mute toggled"}[action]
+
+
+def show_window(name):
+    subprocess.Popen([str(ANSWER_TOOL), name], start_new_session=True, stdin=subprocess.DEVNULL)
+
+
+def execute(intent, request_id=None):
+    action, *args = intent
+    if action in {"guide", "history", "settings"}:
+        show_window(action)
+        return {"guide": "Opening What can I say?", "history": "Opening OmaRelay History",
+                "settings": "Opening OmaRelay Settings"}[action]
+    if action in {"workspace", "workspace-relative"}:
+        require_feature("workspaces")
+        if action == "workspace":
+            return switch_workspace(args[0])
+        dispatch(f'hl.dsp.focus({{ workspace = "{args[0]}" }})')
+        return "Switched workspace"
+    if action == "app":
+        require_feature("apps")
+        return open_app(*desktop_target(history.corrected_name(args[0]), clients()))
+    if action == "open-grok":
+        require_feature("questions")
+        try:
+            return grok.open_app()
+        except grok.GrokError as error:
+            raise VoiceError(str(error)) from None
+    if action == "ask":
+        require_feature("questions")
+        return ask_grok(args[0], request_id)
+    if action == "task":
+        require_feature("tasks")
+        return start_task(args[0], args[1], request_id)
+    if action in {"t3-send", "t3-agents"}:
+        require_feature("tasks")
+        return run_t3(action, args, request_id)
+    if action == "music-play":
+        require_feature("music")
+        return afterlight("beatport", "say", args[0])
+    if action == "media":
+        require_feature("music")
+        return media_control(args[0])
+    if action == "music-like":
+        require_feature("music")
+        afterlight("like", "now")
+        return "Liked the playing track"
+    raise VoiceError("OmaRelay can't do that")
+
+
+RECORDED = {"ask", "task", "t3-send"}
+
+
+def run_request(text, source, attempt=None):
+    """Interpret and run one request. Questions and tasks go into History;
+    so does anything that fails."""
+    attempt = {} if attempt is None else attempt
+    request_id = None
+    try:
+        intent = interpret(text)
+        attempt["action"] = intent[0]
+        if intent[0] in RECORDED:
+            request_id = history.add(text, source)
+        return execute(intent, request_id)
+    except Exception as error:
+        detail = str(error) if isinstance(error, VoiceError) else "The request could not be completed."
+        history.finish(request_id if request_id is not None else history.add(text, source), "Failed", detail)
+        raise
+
+
+def osd(message, duration=2400):
+    subprocess.Popen(["omarchy-osd", "-i", "microphone", "-m", message, "-d", str(duration)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def write_runtime(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=RUNTIME, delete=False) as file:
+        json.dump(data, file)
+        source = Path(file.name)
+    source.replace(path)
+
+
+def capture_overlay_ready():
+    if not preferences.enabled("capture_overlay"):
+        return False
+    try:
+        result = subprocess.check_output(["omarchy-shell", "omarelay-capture", "ping"],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=0.45)
+        return result.strip() == "ready"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def status(phase, text, duration, overlay=False):
+    write_runtime(STATUS, {"phase": phase, "until": int(time.time() * 1000) + duration, "overlay": overlay})
+    if text and not overlay:
+        osd(text, duration)
+
+
+def finish_capture(overlay):
+    status("ready", "", 0)
+    if overlay is False:
+        try:
+            subprocess.run(["omarchy-shell", "-q", "osd", "close"], timeout=0.45,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def read_transcript(output):
+    output = output.strip()
+    if not output:
+        raise VoiceError("No speech was transcribed")
+    try:
+        result = json.loads(output)
+    except ValueError:
+        return output
+    if isinstance(result, str) and result.strip():
+        return result
+    if isinstance(result, dict):
+        if result.get("error") or result.get("ok") is False:
+            raise VoiceError("Superwhisper could not transcribe")
+        for field in ("text", "transcript", "transcription", "cleaned", "inserted_text", "raw"):
+            if isinstance(result.get(field), str) and result[field].strip():
+                return result[field]
+        if isinstance(result.get("result"), dict):
+            return read_transcript(json.dumps(result["result"]))
+        if isinstance(result.get("result"), str) and result["result"].strip():
+            return result["result"]
+    raise VoiceError("No speech was transcribed")
+
+
+def wait_for_transcript(session_id, submitted, timeout=85):
+    # File transcription is asynchronous. The daemon publishes a finished
+    # result to the same record used by `superwhisper read`. Ordinary
+    # dictation can also update it, so require the requested session ID.
+    runtime = Path(os.environ.get("SUPERWHISPER_RUNTIME") or RUNTIME / "superwhisper")
+    last = runtime / "last.json"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with last.open() as source:
+                if os.fstat(source.fileno()).st_mtime >= submitted:
+                    result = json.load(source)
+                    if isinstance(result, dict) and result.get("session_id") == session_id:
+                        return read_transcript(json.dumps(result))
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.15)
+    raise VoiceError("Superwhisper did not return this recording's transcript")
+
+
+def audio_details(path):
+    with wave.open(str(path), "rb") as stream:
+        seconds = stream.getnframes() / stream.getframerate()
+        samples = array.array("h", stream.readframes(stream.getnframes()))
+        return round(seconds, 3), max(map(abs, samples), default=0)
+
+
+def record():
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        attempt = {"started": time.time()}
+        stage = "capture"
+        overlay = None
+        CONTROL.unlink(missing_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix="omarchy-voice-", dir=RUNTIME) as directory:
+                audio = Path(directory) / "command.wav"
+                os.mkfifo(CONTROL, mode=0o600)
+                control = os.open(CONTROL, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    recorder = subprocess.Popen(["pw-record", "--rate", "16000", "--channels", "1",
+                                                 "--format", "s16", str(audio)],
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    overlay = capture_overlay_ready()
+                    status("listening", "Listening…", 30_000, overlay)
+                    try:
+                        ready, _, _ = select.select([control], [], [], 30)
+                        stopped = bool(ready and os.read(control, 1) == b"s")
+                    finally:
+                        if recorder.poll() is None:
+                            recorder.send_signal(signal.SIGINT)
+                        try:
+                            recorder.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            recorder.kill()
+                            recorder.wait()
+                    attempt["recorderExit"] = recorder.returncode
+                    assert recorder.stderr is not None
+                    attempt["recorderError"] = recorder.stderr.read(400).decode(errors="replace").strip()
+                    recorder.stderr.close()
+                finally:
+                    os.close(control)
+                CONTROL.unlink(missing_ok=True)
+                if not stopped:
+                    raise VoiceError("Voice navigation timed out waiting for key release")
+                if not audio.is_file():
+                    raise VoiceError("Microphone recording failed")
+                attempt["seconds"], attempt["peak"] = audio_details(audio)
+                if attempt["seconds"] < 0.3 or attempt["peak"] < 90:
+                    raise VoiceError("No command heard")
+                stage = "transcription"
+                status("processing", "Transcribing…", 90_000, overlay)
+                submitted = time.time()
+                result = subprocess.run(["superwhisper", "transcribe", str(audio)], capture_output=True,
+                                        text=True, timeout=85)
+                attempt["transcriberExit"] = result.returncode
+                attempt["responseBytes"] = len(result.stdout)
+                response = None
+                try:
+                    response = json.loads(result.stdout)
+                    if isinstance(response, dict):
+                        attempt["responseFields"] = sorted(response)
+                except ValueError:
+                    pass
+                if result.returncode:
+                    raise VoiceError("Superwhisper could not transcribe the recording")
+                if isinstance(response, dict) and response.get("ok") is True and "session_id" in response:
+                    try:
+                        transcript = read_transcript(result.stdout)
+                    except VoiceError:
+                        attempt["waitingForSession"] = True
+                        status("processing", "Transcribing…", 90_000, overlay)
+                        transcript = wait_for_transcript(response["session_id"], submitted)
+                else:
+                    transcript = read_transcript(result.stdout)
+                stage = "interpretation"
+                if len(transcript) > 3_000:
+                    raise VoiceError("Voice command was too long")
+                stage = "desktop action"
+                finish_capture(overlay)
+                overlay = None
+                result = run_request(transcript, "Spoken", attempt)
+                if attempt.get("action") in LOUD_ACTIONS:
+                    osd(result)
+                attempt["outcome"] = "Completed"
+        except VoiceError as error:
+            attempt["outcome"] = str(error)
+            raise
+        except Exception as error:
+            attempt["outcome"] = type(error).__name__
+            raise VoiceError(f"Voice navigation failed during {stage}") from error
+        finally:
+            attempt["stage"] = stage
+            attempt["ended"] = time.time()
+            write_runtime(ATTEMPT, attempt)
+            CONTROL.unlink(missing_ok=True)
+            if overlay is not None:
+                finish_capture(overlay)
+
+
+def release():
+    try:
+        control = os.open(CONTROL, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno not in {errno.ENOENT, errno.ENXIO}:
+            raise
+        return
+    try:
+        os.write(control, b"s")
+    finally:
+        os.close(control)
+
+
+def idea_project(target):
+    """The T3 project an idea target means, adding it to T3 the first time if needed."""
+    if target in {"omarelay", "afterlight"}:
+        folder, title = ((ideas.source_checkout(), "OmaRelay") if target == "omarelay"
+                         else (ideas.afterlight_checkout(), "Afterlight 2049"))
+        project = t3.project_for_path(folder)
+        if project is None:
+            if not folder.is_dir():
+                raise VoiceError(f"{title} is missing at {folder}.")
+            project = t3.add_project(folder, title)
+            if project is None:
+                raise VoiceError(f"T3 Code added {title}, but the project is not visible yet. Try again.")
+        return project
+    project = next((item for item in t3.projects() if item["id"] == target), None)
+    if project is None:
+        raise VoiceError("Choose OmaRelay, Afterlight, or a T3 project.")
+    return project
+
+
+def start_idea_thread(identifiers, brief=None, target="omarelay"):
+    """Send the brief for the chosen ideas to a new T3 thread in the target's project."""
+    wanted = set(identifiers)
+    rows = [row for row in ideas.archive() if row["id"] in wanted]
+    if not rows or len(rows) != len(wanted):
+        raise VoiceError("Choose open ideas that still exist.")
+    text = (brief or "").strip() or ideas.brief(rows, target)
+    if len(text) > 12000:
+        raise VoiceError("Keep the brief under 12,000 characters.")
+    first = rows[0]["note"].splitlines()[0][:50]
+    title = {"omarelay": "Improve OmaRelay: ", "afterlight": "Improve Afterlight: "}.get(target, "Idea: ") + first
+    try:
+        thread = t3.start_thread(idea_project(target), text, title=title)
+    except t3.T3Error as error:
+        raise VoiceError(str(error)) from None
+    for row in rows:
+        ideas.set_completed(row["id"], True)
+    t3.reveal(thread)
+    return thread or "started"
+
+
+def idea_ids(value):
+    if not value or not re.fullmatch(r"[1-9][0-9]{0,11}(?:,[1-9][0-9]{0,11}){0,23}", value):
+        raise VoiceError("Give idea numbers separated by commas.")
+    return [int(item) for item in dict.fromkeys(value.split(","))]
+
+
+def idea_command(action, value, target="omarelay"):
+    """Baseline's idea actions. Each prints one short line; errors raise."""
+    if action == "save-idea":
+        note = sys.stdin.read(ideas.MAX_LENGTH + 1).strip()
+        return str(ideas.save(note))
+    identifiers = idea_ids(value)
+    if action == "idea-thread":
+        brief = sys.stdin.read(12001) if not sys.stdin.isatty() else ""
+        return start_idea_thread(identifiers, brief, target or "omarelay")
+    known = {row["id"] for row in ideas.archive()}
+    if not set(identifiers) <= known:
+        raise VoiceError("That idea no longer exists.")
+    for ident in identifiers:
+        ideas.set_completed(ident, action == "idea-done")
+    return "ok"
+
+
+def relay_state():
+    """A compact snapshot for the Baseline panel: no GTK, no network, no t3 call."""
+    phase = "ready"
+    try:
+        status = json.loads(STATUS.read_text())
+        if status.get("phase") in {"listening", "processing"} and float(status.get("until", 0)) > time.time() * 1000:
+            phase = status["phase"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+    def clip(text, limit):
+        if not isinstance(text, str):
+            return None
+        text = " ".join(text.split())
+        return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+    recent = []
+    for row in history.recent()[:8]:
+        recent.append({"id": row["id"], "at": round(row["requested_at"]), "source": row["source"],
+                       "request": clip(row["request"], 240), "status": row["status"],
+                       "detail": clip(row["detail"], 160), "answer": clip(row["answer"], 280),
+                       "thread": row.get("thread")})
+    rows = ideas.archive()
+    rows.sort(key=lambda row: (bool(row["completed"]), -row["id"]))
+    values = preferences.load()
+    return {
+        "phase": phase,
+        "history": recent,
+        "ideas": [{"id": row["id"], "note": clip(row["note"], 240), "created_at": round(row["created_at"]),
+                   "completed": bool(row["completed"])} for row in rows[:12]],
+        "openIdeas": sum(not row["completed"] for row in rows),
+        "features": {key: preferences.enabled(key, values) and not preferences.missing(key)
+                     for key in preferences.FEATURES},
+        "shortcuts": {"voice": "Super+Alt+V", "type": "Super+Alt+T"},
+        "ideaTargets": [{"key": key, "label": label} for key, label in ideas.TARGETS.items()],
+        "grok": {"running": grok.running()},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=("start", "stop", "interpret", "submit", "compose", "history", "settings",
+                                           "guide", "relay-state", "save-idea", "idea-done", "idea-undone",
+                                           "idea-thread", "open-thread"))
+    parser.add_argument("transcript", nargs="?")
+    parser.add_argument("--project", default="omarelay",
+                        help="idea-thread target: omarelay, afterlight, or a T3 project id")
+    args = parser.parse_args()
+    try:
+        if args.action == "interpret":
+            print(json.dumps(interpret(args.transcript or "")))
+        elif args.action == "relay-state":
+            print(json.dumps(relay_state(), ensure_ascii=False, separators=(",", ":")))
+        elif args.action in {"save-idea", "idea-done", "idea-undone", "idea-thread"}:
+            try:
+                print(idea_command(args.action, args.transcript, args.project))
+            except (ValueError, VoiceError, sqlite3.Error) as error:
+                parser.exit(1, str(error).splitlines()[0] + "\n")
+        elif args.action in {"compose", "history", "settings", "guide"}:
+            show_window(args.action)
+        elif args.action == "open-thread":
+            thread = (args.transcript or "").strip()
+            if not re.fullmatch(r"[\w:%.-]{6,200}", thread):
+                parser.exit(1, "Choose a T3 thread.\n")
+            t3.reveal(thread)
+        elif args.action == "submit":
+            command = sys.stdin.read(3001).strip()
+            if not command:
+                raise VoiceError("Enter a request")
+            if len(command) > 3000:
+                raise VoiceError("That request is too long")
+            attempt = {}
+            result = run_request(command, "Typed", attempt)
+            # Music shows its own popup (a media icon, the track); don't cover it.
+            if attempt.get("action") not in OWN_OSD:
+                osd(result)
+        elif args.action == "start":
+            require_feature("voice")
+            record()
+        else:
+            release()
+    except VoiceError as error:
+        if args.action == "interpret":
+            parser.exit(1, str(error) + "\n")
+        osd(str(error))
+    except (OSError, subprocess.SubprocessError, ValueError, wave.Error) as error:
+        print(f"OmaRelay: {type(error).__name__}", file=sys.stderr)
+        osd("OmaRelay could not complete that request")
+
+
+if __name__ == "__main__":
+    main()

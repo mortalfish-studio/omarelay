@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""OmaRelay's windows: the typed prompt, History, Settings, and What can I say?"""
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+sys.dont_write_bytecode = True
+import omarelay_settings as preferences
+import omarelay_t3 as t3
+import omarchy_request_history as history
+
+ASSISTANT_ICON = "󱅰"
+APP_NAME = "OmaRelay"
+NAVIGATOR = Path(__file__).resolve().with_name("omarchy-voice-nav")
+SETTINGS_ICONS = {"voice": "audio-input-microphone-symbolic", "capture_overlay": "media-record-symbolic",
+                  "workspaces": "view-grid-symbolic", "apps": "applications-system-symbolic",
+                  "questions": "dialog-question-symbolic", "tasks": "utilities-terminal-symbolic"}
+
+
+def history_icon(record):
+    status = record["status"]
+    if status == "Failed":
+        return "dialog-error-symbolic"
+    if status == "Running":
+        return "content-loading-symbolic"
+    if record.get("thread") or record.get("agent") == "t3":
+        return "utilities-terminal-symbolic"
+    if record.get("agent") == "grok" or record["answer"]:
+        return "dialog-question-symbolic"
+    return "system-run-symbolic"
+
+
+def day_label(timestamp, today=None):
+    today = today or datetime.now().date()
+    date = datetime.fromtimestamp(timestamp).date()
+    if date == today:
+        return "Today"
+    if date == today - timedelta(days=1):
+        return "Yesterday"
+    return date.strftime("%a, %b %-d" if date.year == today.year else "%b %-d, %Y")
+
+
+def history_days(records, query="", today=None):
+    """Records grouped by day, newest first, keeping those that match every word of query."""
+    words = query.casefold().split()
+    days = {}
+    for record in records:
+        contents = " ".join(record.get(key) or "" for key in ("request", "answer", "detail", "status")).casefold()
+        if all(word in contents for word in words):
+            days.setdefault(day_label(record["requested_at"], today), []).append(record)
+    return days
+
+
+def active_palette():
+    theme = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    try:
+        with (theme / "omarchy/current/theme/colors.toml").open("rb") as file:
+            data = tomllib.load(file)
+    except (OSError, ValueError):
+        return {}
+    return {key: value for key, value in data.items()
+            if isinstance(value, str) and re.fullmatch(r"#[0-9a-f]{6}", value, re.I)}
+
+
+def desktop_appearance(palette, font_family):
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    settings = {}
+    for path in (base / "omarchy/current/theme/shell.toml", config / "omarchy/shell.toml"):
+        try:
+            with path.open("rb") as file:
+                data = tomllib.load(file)
+                settings.update(data.get("font", {}))
+        except (OSError, ValueError, TypeError):
+            continue
+
+    def size(key, fallback):
+        value = settings.get(key)
+        return round(value) if type(value) in (int, float) and 1 <= value <= 96 else fallback
+
+    return palette, font_family, max(10, size("body", size("base-size", 12)))
+
+
+def accent_text(accent, background, foreground):
+    def luminance(color):
+        channels = (int(color[index:index + 2], 16) / 255 for index in (1, 3, 5))
+        linear = (channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+                  for channel in channels)
+        return sum(weight * value for weight, value in zip((0.2126, 0.7152, 0.0722), linear))
+
+    base = luminance(accent) + 0.05
+
+    def contrast(color):
+        ratio = (luminance(color) + 0.05) / base
+        return max(ratio, 1 / ratio)
+
+    for color in (background, foreground):
+        if contrast(color) >= 4.5:
+            return color
+    return max(("#000000", "#ffffff"), key=contrast)
+
+
+def history_css(colors):
+    bg = colors.get("background", "#16151b")
+    fg = colors.get("foreground", "#eadad0")
+    accent = colors.get("accent", fg)
+    on_accent = accent_text(accent, bg, fg)
+    panel = colors.get("dark_background", bg)
+    field = colors.get("lighter_background", bg)
+    destructive = colors.get("red", fg)
+    return f"""
+        .omarchy-settings .settings-rail {{ background: {panel}; }}
+        .omarchy-settings button.settings-nav {{
+            background: transparent; border-color: transparent; border-radius: 4px; padding: 8px;
+        }}
+        .omarchy-settings button.settings-nav:hover {{ background: alpha({fg}, 0.07); }}
+        .omarchy-settings button.settings-nav:checked {{
+            background: alpha({accent}, 0.15); border-color: alpha({accent}, 0.37); color: {accent};
+        }}
+        .omarchy-settings button.settings-nav:focus-visible {{ border-color: {accent}; }}
+        .omarchy-settings .settings-group-title {{ font-size: 0.96em; font-weight: 700; margin-top: 4px; }}
+        .omarchy-settings .settings-group {{
+            background: {panel}; border: 1px solid alpha({fg}, 0.14); border-radius: 4px;
+        }}
+        .omarchy-settings .settings-row + .settings-row {{ border-top: 1px solid alpha({fg}, 0.10); }}
+        .omarchy-settings .settings-icon {{
+            background: alpha({accent}, 0.10); color: {accent}; border-radius: 4px; padding: 7px;
+        }}
+        .omarchy-settings .settings-status {{ color: {accent}; }}
+        .omarchy-settings .settings-status.needs-setup {{ color: {destructive}; }}
+        .omarchy-settings .settings-empty {{ color: alpha({fg}, 0.76); }}
+        .history-timeline switch:checked {{ background: alpha({accent}, 0.6); }}
+        .history-timeline button.destructive-action {{
+            color: {destructive}; border-color: alpha({destructive}, 0.45);
+        }}
+        .history-timeline button.destructive-action:hover {{
+            background: alpha({destructive}, 0.13); border-color: {destructive};
+        }}
+        .history-timeline .history-date {{ font-weight: 700; }}
+        .history-timeline .history-card {{
+            background: {panel}; border: 1px solid alpha({fg}, 0.15); border-radius: 4px;
+        }}
+        .history-timeline .history-card.expanded {{ border-color: alpha({accent}, 0.45); border-left: 2px solid {accent}; }}
+        .history-timeline .history-card.selected {{
+            background: mix({panel}, {accent}, 0.10); border-color: alpha({accent}, 0.68);
+        }}
+        .history-timeline checkbutton.history-selection {{
+            border: 1px solid transparent; border-radius: 4px; padding-left: 10px;
+        }}
+        .history-timeline checkbutton.history-selection:hover {{ background: alpha({fg}, 0.06); }}
+        .history-timeline checkbutton.history-selection:focus-visible {{ border-color: {accent}; }}
+        .history-timeline checkbutton.history-selection check:checked {{
+            background: {accent}; color: {on_accent}; border-color: {accent};
+        }}
+        .history-timeline .history-follow-ups {{
+            border-left: 2px solid alpha({accent}, 0.38); padding-left: 8px;
+        }}
+        .history-timeline .history-action {{ border-color: alpha({fg}, 0.09); }}
+        .history-timeline button.history-toggle {{
+            background: transparent; border-color: transparent; border-radius: 4px; padding: 0;
+        }}
+        .history-timeline button.history-toggle:hover {{ background: {field}; }}
+        .history-timeline button.history-toggle:checked {{ background: alpha({accent}, 0.06); }}
+        .history-timeline button.history-toggle:focus-visible {{ border-color: {accent}; }}
+        .history-timeline .history-chevron {{ color: {accent}; }}
+        .history-timeline .history-row-icon {{ color: {accent}; }}
+        .history-timeline .history-row-icon.failed {{ color: {destructive}; }}
+    """
+
+
+def interface_css(appearance):
+    palette, font, body = appearance
+    bg = palette.get("background", "#16151b")
+    fg = palette.get("foreground", "#eadad0")
+    accent = palette.get("accent", fg)
+    on_accent = accent_text(accent, bg, fg)
+    panel = palette.get("dark_background", bg)
+    field = palette.get("lighter_background", bg)
+    selection = palette.get("selection", field)
+    muted = palette.get("dark_foreground", fg)
+    font_family = f"{json.dumps(font, ensure_ascii=False)}, monospace"
+    return f"""
+        .omarchy-request {{
+            background-color: {bg}; color: {fg};
+            font-family: {font_family}; font-size: {body}px;
+        }}
+        popover.relay-menu {{
+            color: {fg}; font-family: {font_family}; font-size: {body}px;
+        }}
+        .omarchy-request .relay-toolbar {{
+            min-height: 32px; padding: 0 7px; background: {bg}; color: {fg};
+            box-shadow: inset 0 -1px alpha({fg}, 0.15);
+        }}
+        .omarchy-request .relay-toolbar .relay-window-title {{ font-size: 0.92em; font-weight: 700; }}
+        .omarchy-request .relay-toolbar .relay-wordmark {{ font-weight: 700; }}
+        .omarchy-request .relay-toolbar .assistant-icon {{ color: {accent}; font-size: 1.16em; }}
+        .omarchy-request entry, .omarchy-request searchentry, .omarchy-request button {{
+            background: {field}; color: {fg}; border: 1px solid alpha({fg}, 0.11);
+            border-radius: 4px; box-shadow: none;
+        }}
+        .omarchy-request entry:focus-within, .omarchy-request searchentry:focus-within,
+        .omarchy-request button:focus-visible, .omarchy-request .relay-editor:focus-within {{
+            border-color: {accent}; box-shadow: none;
+        }}
+        .omarchy-request button:hover {{ border-color: alpha({accent}, 0.45); }}
+        .omarchy-request button:disabled {{ opacity: 0.45; }}
+        .omarchy-request button.suggested-action {{
+            background: {accent}; color: {on_accent}; font-weight: 700;
+        }}
+        .omarchy-request button.relay-action, .omarchy-request menubutton.relay-action > button {{
+            min-height: 29px; padding: 2px 10px;
+        }}
+        .omarchy-request button.relay-icon, .omarchy-request menubutton.relay-icon > button {{
+            min-height: 28px; min-width: 28px; padding: 2px;
+        }}
+        .omarchy-request .relay-toolbar button.relay-icon,
+        .omarchy-request .relay-toolbar menubutton.relay-icon > button {{
+            min-height: 24px; min-width: 24px; background: transparent; border-color: transparent;
+        }}
+        .omarchy-request .relay-toolbar button.relay-icon:hover,
+        .omarchy-request .relay-toolbar menubutton.relay-icon > button:hover {{
+            background: alpha({accent}, 0.10);
+        }}
+        .omarchy-request .relay-toolbar button.relay-icon:focus-visible,
+        .omarchy-request .relay-toolbar menubutton.relay-icon > button:focus-visible {{
+            border-color: {accent};
+        }}
+        popover.relay-menu > contents {{
+            background: {panel}; color: {fg}; border: 1px solid alpha({fg}, 0.20);
+            border-radius: 4px; padding: 5px;
+        }}
+        popover.relay-menu button.relay-menu-row {{
+            background: transparent; color: {fg}; border: 1px solid transparent;
+            border-radius: 4px; box-shadow: none; min-height: 26px; padding: 2px 8px;
+        }}
+        popover.relay-menu button.relay-menu-row:hover {{
+            background: alpha({accent}, 0.12); border-color: alpha({accent}, 0.28);
+        }}
+        popover.relay-menu button.relay-menu-row:focus-visible {{ border-color: {accent}; }}
+        .omarchy-request .prompt-context {{
+            background: alpha({accent}, 0.07); border-radius: 4px; padding: 1px 4px 1px 8px;
+        }}
+        .omarchy-request .prompt-context .context-source {{ color: {accent}; font-size: 0.88em; }}
+        .omarchy-request .prompt-context button.relay-icon {{
+            min-width: 21px; min-height: 21px; padding: 0;
+            background: transparent; border-color: transparent;
+        }}
+        .omarchy-request .prompt-context button.relay-icon:hover,
+        .omarchy-request .prompt-context button.relay-icon:focus-visible {{
+            background: alpha({accent}, 0.12); border-color: alpha({accent}, 0.35);
+        }}
+        .omarchy-request .quiet-button {{ background: transparent; border-color: transparent; }}
+        .omarchy-request .relay-input-line entry, .omarchy-request .relay-input-line searchentry {{
+            min-height: 32px; padding: 0 8px;
+        }}
+        .omarchy-request .relay-input-line button.relay-action {{
+            min-height: 30px; padding: 0 12px;
+        }}
+        .omarchy-request separator {{ background: alpha({fg}, 0.12); }}
+        .omarchy-request .request-meta {{ color: {muted}; font-size: 0.88em; }}
+        .omarchy-request .request-heading {{ font-size: 1.45em; font-weight: 700; }}
+        .omarchy-request .pane-heading {{ font-size: 0.88em; font-weight: 700; letter-spacing: 0.06em; }}
+        .omarchy-request .request-section, .omarchy-request .history-question,
+        .omarchy-request .settings-row-title {{ font-size: 1.06em; font-weight: 700; }}
+        .omarchy-request .request-body, .omarchy-request .history-answer {{ line-height: 1.48; }}
+        .omarchy-request .relay-footer {{
+            background: {bg}; border-top: 1px solid alpha({fg}, 0.15); padding: 8px 12px;
+        }}
+        .omarchy-request .relay-editor {{
+            background: {field}; border: 1px solid alpha({fg}, 0.18); border-radius: 4px;
+        }}
+        .omarchy-request .relay-editor textview,
+        .omarchy-request .relay-editor text {{
+            background: transparent; color: {fg};
+        }}
+        .omarchy-request .relay-editor selection {{ background: {selection}; color: {fg}; }}
+        .omarchy-request .relay-disclosure > title {{
+            color: {fg}; padding: 5px 0; font-weight: 700;
+        }}
+        .omarchy-request label selection {{ background: {selection}; color: {fg}; }}
+        .omarchy-request .failed {{ color: {palette.get("red", fg)}; }}
+    """
+
+
+def desktop_ui(mode, draft=None):
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+
+    executable = str(Path(__file__).resolve())
+
+    def launch(*args):
+        subprocess.Popen([executable, *args], start_new_session=True, stdin=subprocess.DEVNULL)
+
+    def action_button(label, callback=None, *, primary=False):
+        button = Gtk.Button(label=label)
+        button.add_css_class("relay-action")
+        if primary:
+            button.add_css_class("suggested-action")
+        if callback:
+            button.connect("clicked", lambda *_: callback())
+        return button
+
+    def icon_button(icon, label):
+        button = Gtk.Button(icon_name=icon, tooltip_text=label)
+        button.add_css_class("relay-icon")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, label)])
+        return button
+
+    def action_row():
+        return Adw.WrapBox(child_spacing=8, line_spacing=6, align=1.0)
+
+    def input_line(field, action):
+        line = Gtk.Box(spacing=6)
+        line.add_css_class("relay-input-line")
+        field.set_hexpand(True)
+        field.set_valign(Gtk.Align.FILL)
+        action.set_valign(Gtk.Align.FILL)
+        line.append(field)
+        line.append(action)
+        return line
+
+    def set_window_body(window, body):
+        if window.relay_body is not None:
+            window.relay_frame.remove(window.relay_body)
+        window.relay_body = body
+        if body is not None:
+            body.set_vexpand(True)
+            window.relay_frame.append(body)
+
+    def install_footer(window):
+        body = window.relay_body
+        set_window_body(window, None)
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        layout.append(body)
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        footer.add_css_class("relay-footer")
+        actions = action_row()
+        footer.append(actions)
+        layout.append(footer)
+        set_window_body(window, layout)
+        return footer, actions
+
+    def action_menu(label, *, icon=None):
+        button = Gtk.MenuButton(tooltip_text=label)
+        if icon:
+            button.set_icon_name(icon)
+            button.add_css_class("relay-icon")
+        else:
+            button.set_label(label)
+            button.set_always_show_arrow(True)
+            button.add_css_class("relay-action")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, label)])
+        menu = Gtk.Popover()
+        menu.add_css_class("relay-menu")
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        menu.set_child(rows)
+        button.set_popover(menu)
+
+        def add(text, callback, *, dismiss=True, shortcut=None):
+            item = Gtk.Button()
+            caption = Gtk.Label(label=text, xalign=0)
+            item.set_child(caption)
+            item.add_css_class("relay-menu-row")
+            item.set_tooltip_text(shortcut)
+            item.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, text)])
+
+            def picked(_button):
+                if dismiss:
+                    menu.popdown()
+                callback(caption)
+
+            item.connect("clicked", picked)
+            rows.append(item)
+
+        return button, add
+
+    def window_header(window, section=None, *, menu_items=()):
+        window.set_decorated(False)
+        header = Gtk.HeaderBar(show_title_buttons=False)
+        header.add_css_class("relay-toolbar")
+        caption_text = window.get_title().removeprefix(f"{APP_NAME} ")
+        caption = Gtk.Label(label="" if caption_text == APP_NAME else caption_text,
+                            ellipsize=Pango.EllipsizeMode.END)
+        caption.add_css_class("relay-window-title")
+        header.set_title_widget(caption)
+        brand = Gtk.Box(spacing=7)
+        brand.append(logo())
+        wordmark = Gtk.Label(label=APP_NAME)
+        wordmark.add_css_class("relay-wordmark")
+        brand.append(wordmark)
+        header.pack_start(brand)
+        window.relay_header = header
+        window.relay_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        window.relay_frame.append(header)
+        window.relay_body = None
+        window.set_child(window.relay_frame)
+        if window.get_modal():
+            key_handler(window, lambda key, _mods: (window.close() or True) if key == Gdk.KEY_Escape else False)
+        if section is not None:
+            menu, add = action_menu("OmaRelay menu", icon="view-more-symbolic")
+            for title, callback in menu_items:
+                add(title, lambda _label, callback=callback: callback())
+            routes = (
+                ("compose", "Type a request"), ("history", "History"),
+                ("settings", "Settings"), ("guide", "What can I say?"),
+            )
+            for index, (route, title) in enumerate(routes, 1):
+                if route != section:
+                    add(title, lambda _label, route=route: launch(route), shortcut=f"Alt+{index}")
+            header.pack_end(menu)
+
+            def switch_view(key, modifiers):
+                if modifiers & Gdk.ModifierType.ALT_MASK and not ctrl(modifiers) and Gdk.KEY_1 <= key < Gdk.KEY_1 + len(routes):
+                    route, _title = routes[key - Gdk.KEY_1]
+                    if route != section:
+                        launch(route)
+                    return True
+                return False
+
+            key_handler(window, switch_view)
+        return header
+
+    def apply_theme(window, timeline=False):
+        window.add_css_class("omarchy-request")
+        if timeline:
+            window.add_css_class("history-timeline")
+        display = window.get_display()
+        provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        current = None
+        font = "monospace"
+        font_revision = object()
+
+        def refresh():
+            nonlocal current, font, font_revision
+            palette = active_palette()
+            config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            try:
+                revision = (config / "fontconfig/fonts.conf").stat().st_mtime_ns
+            except OSError:
+                revision = None
+            if font_revision != revision:
+                font_revision = revision
+                try:
+                    result = subprocess.check_output(["fc-match", "-f", "%{family[0]}", "monospace"],
+                                                     timeout=1, text=True).strip()
+                    if result and result.isprintable():
+                        font = result
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            appearance = desktop_appearance(palette, font)
+            css = interface_css(appearance)
+            if timeline:
+                css += history_css(appearance[0])
+            if css != current:
+                current = css
+                provider.load_from_string(css)
+            return True
+
+        def cleanup(*_):
+            GLib.source_remove(timer)
+            Gtk.StyleContext.remove_provider_for_display(display, provider)
+            return False
+
+        refresh()
+        timer = GLib.timeout_add_seconds(2, refresh)
+        window.connect("close-request", cleanup)
+
+    def key_handler(widget, handler):
+        controller = Gtk.EventControllerKey()
+        controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        controller.connect("key-pressed", lambda _ctl, key, _code, state: handler(key, state))
+        widget.add_controller(controller)
+
+    def ctrl(state):
+        return bool(state & Gdk.ModifierType.CONTROL_MASK)
+
+    def logo():
+        label = Gtk.Label(label=ASSISTANT_ICON)
+        label.add_css_class("assistant-icon")
+        return label
+
+    def meta(text=""):
+        label = Gtk.Label(label=text, xalign=0)
+        label.add_css_class("request-meta")
+        return label
+
+    def page_heading(text):
+        label = Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, margin_top=5)
+        label.add_css_class("request-heading")
+        return label
+
+    def auxiliary_window(application, title, *, section="", escape=True):
+        window = Gtk.ApplicationWindow(application=application, title=title, default_width=620, default_height=565)
+        header = window_header(window, section)
+        refresh_button = icon_button("view-refresh-symbolic", "Refresh")
+        header.pack_end(refresh_button)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        set_window_body(window, scroll)
+        width = Adw.Clamp(maximum_size=690, tightening_threshold=620)
+        scroll.set_child(width)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=15,
+                          margin_bottom=15, margin_start=16, margin_end=16)
+        width.set_child(content)
+        apply_theme(window, timeline=True)
+        if escape:
+            key_handler(window, lambda key, _mods: (window.close() or True) if key == Gdk.KEY_Escape else False)
+        return window, content, refresh_button
+
+    def information_card(symbol, title, detail, selectable=False, readable=False):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.add_css_class("history-card")
+        icon = Gtk.Image.new_from_icon_name(symbol)
+        icon.add_css_class("history-row-icon")
+        icon.set_margin_start(12)
+        icon.set_valign(Gtk.Align.CENTER)
+        row.append(icon)
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, hexpand=True,
+                        margin_top=10, margin_bottom=10, margin_end=11)
+        label = Gtk.Label(label=title, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                          selectable=selectable, max_width_chars=68)
+        label.add_css_class("request-section")
+        words.append(label)
+        if detail:
+            secondary = Gtk.Label(label=detail, xalign=0) if readable else meta(detail)
+            secondary.set_wrap(True)
+            secondary.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            secondary.set_max_width_chars(80)
+            secondary.set_selectable(selectable)
+            if readable:
+                secondary.add_css_class("request-body")
+            words.append(secondary)
+        row.append(words)
+        return row
+
+    def compose_window(application, draft=None):
+        window = application.get_active_window()
+        if window is not None:
+            if draft is not None:
+                window.prompt_entry.set_text(draft)
+                window.prompt_entry.set_position(-1)
+            window.present()
+            window.prompt_entry.grab_focus()
+            return
+
+        window = Gtk.ApplicationWindow(application=application, title=APP_NAME)
+        window.set_default_size(480, -1)
+        window.set_resizable(False)
+        window_header(window, "compose")
+        apply_theme(window)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5,
+                          margin_top=10, margin_bottom=8, margin_start=10, margin_end=10)
+        set_window_body(window, content)
+        entry = Gtk.Entry(placeholder_text="Workspace, app, question, or code task", max_length=3000,
+                          width_chars=10, max_width_chars=46)
+        entry.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, "Request")])
+        window.prompt_entry = entry
+        run = action_button("Run", primary=True)
+        run.set_sensitive(False)
+        run.set_tooltip_text("Run request · Enter")
+        content.append(input_line(entry, run))
+        window.set_default_widget(run)
+        hint = meta("“go to code” · “open Spotify” · “what is…?” · “code task: …”   ↑ ↓ History")
+        hint.set_wrap(True)
+        content.append(hint)
+
+        def submit(*_):
+            command = entry.get_text().strip()
+            if not command:
+                return
+            window.close()
+            process = subprocess.Popen([str(NAVIGATOR), "submit"], stdin=subprocess.PIPE, text=True,
+                                       start_new_session=True)
+            with process.stdin as request:
+                request.write(command)
+
+        recall = {"rows": None, "index": -1, "draft": ""}
+
+        def prompt_keys(key, modifiers):
+            if key == Gdk.KEY_Escape:
+                window.close()
+                return True
+            if ctrl(modifiers) and key == Gdk.KEY_h:
+                launch("history")
+                return True
+            if key not in (Gdk.KEY_Up, Gdk.KEY_Down) or not entry.get_mapped():
+                return False
+            if recall["rows"] is None:
+                recall["rows"] = list(dict.fromkeys(row["request"] for row in history.recent()))
+            if not recall["rows"]:
+                return False
+            if recall["index"] == -1:
+                recall["draft"] = entry.get_text()
+            offset = 1 if key == Gdk.KEY_Up else -1
+            recall["index"] = min(len(recall["rows"]) - 1, max(-1, recall["index"] + offset))
+            entry.set_text(recall["rows"][recall["index"]] if recall["index"] >= 0 else recall["draft"])
+            entry.set_position(-1)
+            return True
+
+        entry.connect("changed", lambda field: run.set_sensitive(bool(field.get_text().strip())))
+        entry.connect("activate", submit)
+        run.connect("clicked", submit)
+        if draft:
+            entry.set_text(draft)
+            entry.set_position(-1)
+        key_handler(entry, prompt_keys)
+        key_handler(window, lambda key, mods: prompt_keys(key, mods) if key == Gdk.KEY_Escape
+                    or (ctrl(mods) and key == Gdk.KEY_h) else False)
+        window.present()
+        entry.grab_focus()
+
+    def history_window(application):
+        window, content, refresh_button = auxiliary_window(application, f"{APP_NAME} History", section="history")
+        search = Gtk.SearchEntry(placeholder_text="Search history")
+        search.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, "Search history")])
+        window.relay_frame.insert_child_after(search, window.relay_header)
+        search.set_margin_start(16)
+        search.set_margin_end(16)
+        search.set_margin_top(8)
+
+        def remove(record):
+            history.remove([record["id"]])
+            refresh()
+
+        def again(record):
+            launch("compose", " ".join(record["request"].split()))
+
+        def refresh(*_):
+            while child := content.get_first_child():
+                content.remove(child)
+            days = history_days(history.recent()[:300], search.get_text())
+            if not days:
+                content.append(meta("Nothing yet. Questions, code tasks, and anything that failed show here."
+                                    if not search.get_text() else "Nothing matches."))
+            for label, records in days.items():
+                heading = Gtk.Label(label=label, xalign=0, margin_top=6)
+                heading.add_css_class("request-section")
+                content.append(heading)
+                for record in records:
+                    when = datetime.fromtimestamp(record["requested_at"]).strftime("%H:%M")
+                    detail = "  ·  ".join(filter(None, (when, record["source"], record["status"],
+                                                        record["detail"])))
+                    row = information_card(history_icon(record), record["request"], detail, selectable=True)
+                    buttons = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER, margin_end=8)
+                    if record.get("thread"):
+                        open_button = icon_button("go-jump-symbolic", "Open in T3")
+                        open_button.connect("clicked", lambda _b, thread=record["thread"]: t3.reveal(thread))
+                        buttons.append(open_button)
+                    retry = icon_button("edit-redo-symbolic", "Edit and run again")
+                    retry.connect("clicked", lambda _b, record=record: again(record))
+                    buttons.append(retry)
+                    delete = icon_button("user-trash-symbolic", "Remove from History")
+                    delete.connect("clicked", lambda _b, record=record: remove(record))
+                    buttons.append(delete)
+                    row.append(buttons)
+                    content.append(row)
+
+        search.connect("search-changed", refresh)
+        refresh_button.connect("clicked", refresh)
+        window.refresh_view = refresh
+        return window
+
+    def settings_window(application):
+        window, content, refresh_button = auxiliary_window(application, f"{APP_NAME} Settings", section="settings")
+        window.add_css_class("omarchy-settings")
+        refresh_button.set_visible(False)
+        message = meta()
+        message.set_wrap(True)
+        message.set_visible(False)
+        content.append(message)
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        rows.add_css_class("settings-group")
+        content.append(rows)
+        cards = {}
+
+        def failure(text):
+            message.set_text(text)
+            message.set_visible(True)
+
+        def install(button):
+            if button.install_command:
+                try:
+                    subprocess.Popen(button.install_command, start_new_session=True, stdin=subprocess.DEVNULL)
+                except OSError:
+                    failure("Omarchy could not open the installer.")
+
+        for key, (title, description, _commands) in preferences.FEATURES.items():
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.add_css_class("settings-row")
+            top = Gtk.Box(spacing=10, margin_top=11, margin_start=11, margin_end=11, margin_bottom=11)
+            symbol = Gtk.Image.new_from_icon_name(SETTINGS_ICONS.get(key, "preferences-system-symbolic"))
+            symbol.add_css_class("settings-icon")
+            symbol.set_valign(Gtk.Align.CENTER)
+            top.append(symbol)
+            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            name = Gtk.Label(label=title, xalign=0, wrap=True)
+            name.add_css_class("settings-row-title")
+            words.append(name)
+            words.append(meta(description))
+            words.get_last_child().set_wrap(True)
+            status = meta()
+            status.add_css_class("settings-status")
+            status.add_css_class("needs-setup")
+            words.append(status)
+            top.append(words)
+            toggle = Gtk.Switch(valign=Gtk.Align.CENTER)
+            toggle.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, title)])
+            top.append(toggle)
+            card.append(top)
+            setup = action_button("")
+            setup.set_halign(Gtk.Align.END)
+            setup.set_margin_end(11)
+            setup.set_margin_bottom(10)
+            setup.install_command = None
+            setup.connect("clicked", install)
+            card.append(setup)
+            rows.append(card)
+            cards[key] = (toggle, status, setup)
+
+            def changed(switch, _property, key=key):
+                if window.refreshing:
+                    return
+                try:
+                    preferences.save(key, switch.get_active())
+                except OSError:
+                    failure("OmaRelay could not save the setting.")
+                refresh()
+
+            toggle.connect("notify::active", changed)
+
+        # A name you can say for Grok Bot: "Ask Alex, …".
+        nickname = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6)
+        title = Gtk.Label(label="Another name for Grok Bot", xalign=0)
+        title.add_css_class("settings-row-title")
+        nickname.append(title)
+        nickname.append(meta("Say “Ask <name>, …” to send a question to Grok Bot. Leave empty for none."))
+        field = Gtk.Entry(placeholder_text="Name", max_length=48, hexpand=True)
+        field.update_property([Gtk.AccessibleProperty.LABEL], [GObject.Value(str, "Another name for Grok Bot")])
+        save_name = action_button("Save name", primary=True)
+        nickname.append(input_line(field, save_name))
+        content.append(nickname)
+
+        def store_name(*_):
+            try:
+                preferences.save_assistant_name("grok", field.get_text())
+            except ValueError as error:
+                failure(str(error))
+                return
+            except OSError:
+                failure("OmaRelay could not save the name.")
+                return
+            message.set_visible(False)
+
+        field.connect("activate", store_name)
+        save_name.connect("clicked", store_name)
+        window.refreshing = False
+
+        def refresh(*_):
+            window.refreshing = True
+            try:
+                values = preferences.load()
+                for key, (toggle, status, setup) in cards.items():
+                    toggle.set_active(preferences.enabled(key, values))
+                    missing = preferences.missing(key)
+                    status.set_text("Missing " + ", ".join(missing) if missing else "")
+                    status.set_visible(bool(missing))
+                    command = preferences.feature_install(key)
+                    setup.install_command = command[1] if command else None
+                    setup.set_visible(bool(command))
+                    if command:
+                        setup.set_label(command[0])
+                field.set_text(preferences.assistant_names(values).get("grok", ""))
+            finally:
+                window.refreshing = False
+
+        window.refresh_view = refresh
+        return window
+
+    def guide_window(application):
+        from omarelay_guide import command_guide
+
+        window, content, refresh_button = auxiliary_window(application, "What can I say?", section="guide")
+        icons = {"Workspaces": "view-grid-symbolic", "Apps": "applications-system-symbolic",
+                 "Questions → Grok Bot": "dialog-question-symbolic", "Code tasks → T3": "utilities-terminal-symbolic",
+                 "OmaRelay": "audio-input-microphone-symbolic"}
+
+        def refresh(*_):
+            while child := content.get_first_child():
+                content.remove(child)
+            for section, commands in command_guide().items():
+                title = Gtk.Label(label=section, xalign=0, margin_top=6)
+                title.add_css_class("request-section")
+                content.append(title)
+                for phrase, explanation in commands:
+                    content.append(information_card(icons.get(section, "help-browser-symbolic"), phrase,
+                                                    explanation, selectable=True))
+
+        refresh_button.connect("clicked", refresh)
+        window.refresh_view = refresh
+        return window
+
+    windows = {"history": history_window, "settings": settings_window, "guide": guide_window}
+    if mode in windows:
+        make_window = windows[mode]
+        app = Gtk.Application(application_id={"history": "local.omarchy.RequestHistory"}.get(
+            mode, f"local.omarchy.OmaRelay.{mode}"))
+
+        def activate_view(application):
+            window = application.get_active_window() or make_window(application)
+            window.present()
+            GLib.idle_add(window.refresh_view)
+
+        app.connect("activate", activate_view)
+        app.run([sys.argv[0]])
+    else:
+        app = Gtk.Application(application_id="local.omarchy.TypedPrompt", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+
+        def prompt_command_line(application, line):
+            args = line.get_arguments()[1:]
+            compose_window(application, args[1] if len(args) > 1 else None)
+            return 0
+
+        app.connect("command-line", prompt_command_line)
+        app.run([sys.argv[0], "compose", *([draft] if draft else [])])
+
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else "compose"
+    # "show" and "continue" come from notifications older versions sent.
+    command = {"show": "history", "continue": "history"}.get(command, command)
+    if command not in {"compose", "history", "settings", "guide"}:
+        sys.exit(f"usage: {Path(sys.argv[0]).name} [compose [draft]|history|settings|guide]")
+    desktop_ui(command, sys.argv[2][:3000] if command == "compose" and len(sys.argv) > 2 else None)

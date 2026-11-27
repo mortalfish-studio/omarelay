@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Name=OmaRelay
+Comment=Switch workspace, open an app, ask Grok Bot, or send a code task to T3
+Exec=omarchy-voice-nav compose
+TryExec=omarchy-voice-nav
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;
+Keywords=voice;dictation;workspace;grok;t3;
+Actions=History;Guide;Settings;
+
+[Desktop Action History]
+Name=History
+Exec=omarchy-voice-nav history
+
+[Desktop Action Guide]
+Name=What can I say?
+Exec=omarchy-voice-nav guide
+
+[Desktop Action Settings]
+Name=Settings
+Exec=omarchy-voice-nav settings

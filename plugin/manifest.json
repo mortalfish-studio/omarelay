@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "mortalfish.voice-navigation",
+  "name": "OmaRelay",
+  "version": "2.0.0",
+  "author": "mortalfish",
+  "description": "Show the OmaRelay listening and transcribing indicator while push-to-talk is active",
+  "kinds": ["service"],
+  "entryPoints": { "service": "capture/CaptureService.qml" }
+}
