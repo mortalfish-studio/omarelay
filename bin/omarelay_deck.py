@@ -32,6 +32,13 @@ SAVE = re.compile(rf"^save\s+(?P<what>{DECK}|tonight|the night|what'?s\s+(?:been
 SLEEP = re.compile(rf"^(?:(?:set\s+(?:a\s+)?)?sleep(?:\s+timer)?|stop\s+{DECK}|stop\s+the\s+music)\s+(?:in|for|after)\s+(?:{AMOUNT}\s+{UNIT}|(?P<song>this\s+song|the\s+song))$", re.I)
 SLEEP_OFF = re.compile(r"^(?:cancel|turn off)\s+(?:the\s+)?sleep(?:\s+timer)?$|^sleep(?:\s+timer)?\s+off$", re.I)
 AUTODJ = re.compile(r"^(?:(?:turn|switch)\s+(?P<pre>on|off)\s+(?:the\s+)?auto[\s-]?d\.?\s?j\.?|auto[\s-]?d\.?\s?j\.?\s+(?P<post>on|off))$", re.I)
+THIS = r"(?:this|this\s+(?:song|track|tune|one)|what'?s\s+playing|the\s+song\s+that'?s\s+playing)"
+GRAB = re.compile(rf"^(?:add|put|save)\s+{THIS}\s+(?:to|on|in|into)\s+{DECK}(?P<next>\s+next)?$|^(?:play|put)\s+{THIS}\s+next\s+on\s+{DECK}$", re.I)
+FIND_ADD = re.compile(rf"^(?:add|put|queue)\s+(?P<what>.+?)\s+(?:to|on|in|into)\s+{DECK}(?P<next>\s+next)?$"
+                      rf"|^play\s+(?P<what2>.+?)\s+next\s+on\s+{DECK}$", re.I)
+GROW = re.compile(rf"^(?:build|make|grow|start)\s+(?:me\s+)?(?:an?\s+)?(?:(?P<n>[\w.-]+(?:\s+\w+)?)[\s-]+(?P<unit>hours?|hrs?|minutes?|mins?)\s+)?"
+                  rf"(?:deck|set|playlist|dj set|mix)\s+(?:from|out of|based on|around)\s+{THIS}$", re.I)
+NEXT_UP = re.compile(rf"^(?:what'?s|what\s+is|what\s+comes)\s+(?:up\s+)?next(?:\s+on\s+{DECK})?$", re.I)
 CROSSFADE = re.compile(r"^(?:(?:turn|switch)\s+(?P<pre>on|off)\s+crossfade|crossfade\s+(?P<post>on|off))$", re.I)
 
 
@@ -67,6 +74,16 @@ def interpret(raw):
         minutes = amount(m["n"], m["unit"])
         if minutes:
             return ("deck", ["sleep", str(max(1, min(240, minutes)))])
+    if m := GROW.match(text):
+        minutes = amount(m["n"], m["unit"]) if m["n"] and m["unit"] else 60
+        return ("deck", ["build-from-playing", str(max(10, min(240, minutes or 60)))])
+    if NEXT_UP.match(text):
+        return ("deck", ["next-up"])
+    if m := GRAB.match(text):
+        return ("deck", ["grab"] + (["--next"] if m["next"] or re.search(r"\bnext\b", text, re.I) else []))
+    if m := FIND_ADD.match(text):
+        what = (m["what"] or m["what2"]).strip()[:150]
+        return ("deck", ["find-add", what] + (["--next"] if m["next"] or m["what2"] else []))
     if m := BUILD.match(text):
         minutes = 60
         if m["n1"] and m["unit1"]:
@@ -142,7 +159,9 @@ def run(intent):
                 "undo": "Undone", "shuffle": "Shuffled the Deck", "clear": "Cleared the Deck",
                 "everywhere": "Deck playing everywhere", "where": "Deck on the laptop", "shape": "Shaped the Deck",
                 "save": f"Saved as {args[1] if len(args) > 1 else ''}", "autodj": f"Auto-DJ {args[-1]}",
-                "crossfade": f"Crossfade {args[-1]}", "sleep": "Sleep timer set" if args[-1] != "off" else "Sleep timer off"}[args[0]]
+                "crossfade": f"Crossfade {args[-1]}",
+                "grab": "Adding it to the Deck…", "find-add": f"Finding {args[1][:40] if len(args) > 1 else ''}…",
+                "build-from-playing": "Grok is growing a set from this song…", "next-up": "What's next…", "sleep": "Sleep timer set" if args[-1] != "off" else "Sleep timer off"}[args[0]]
     try:
         subprocess.Popen([tool(), "deck", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)

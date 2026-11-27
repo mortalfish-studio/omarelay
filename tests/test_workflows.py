@@ -166,6 +166,11 @@ class Workflows(unittest.TestCase):
             "set a sleep timer for an hour": ("deck", ["sleep", "60"]), "cancel the sleep timer": ("deck", ["sleep", "off"]),
             "turn on auto DJ": ("deck", ["autodj", "on"]), "auto-DJ off": ("deck", ["autodj", "off"]),
             "crossfade on": ("deck", ["crossfade", "on"]),
+            "add this song to the deck": ("deck", ["grab"]), "play this next on the deck": ("deck", ["grab", "--next"]),
+            "play Blue Monday next on the deck": ("deck", ["find-add", "Blue Monday", "--next"]),
+            "add Hypnotized by Purple Disco Machine to the deck": ("deck", ["find-add", "Hypnotized by Purple Disco Machine"]),
+            "build a two hour set from this song": ("deck", ["build-from-playing", "120"]),
+            "what's next on the deck": ("deck", ["next-up"]),
             # OmaRelay's own windows
             "what can I say": ("guide",), "hey OmaRelay, open history": ("history",),
         }

@@ -62,6 +62,9 @@ Baseline's Deck (the set of songs on workspace 7) by plain phrases, worked out o
 - “Save tonight as Friday” (the whole night), “Save what's been played”, “Save the deck as Warm up” (what's to come).
 - “Sleep in 30 minutes”, “Stop the music after this song”, “Cancel the sleep timer”.
 - “Turn on auto DJ” / “Auto DJ off”, “Crossfade on” (Sonos).
+- “Add this song to the deck” (what you're hearing, from any app; “play this next on the deck” puts it next), “Play Blue Monday next on the deck”, “Add Hypnotized by Purple Disco Machine to the deck” (found on your music service).
+- “Build a set from this song” (or “a two hour set from this song”): grows a set from what's playing.
+- “What's next on the deck?” answers in the music popup.
 
 ## History, Settings, and What can I say?
 

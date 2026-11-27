@@ -53,6 +53,8 @@ def command_guide():
             ("Build a two hour set for a rooftop party", "Grok builds it in the background and it lands in the Deck."),
             ("Shape the deck by tempo · Turn on auto DJ", "Also energy or key; Auto-DJ keeps the night going."),
             ("Save tonight as Friday · Sleep in 30 minutes", "Keep the night as a set; stop the music later."),
+            ("Add this song to the deck · Play Blue Monday next on the deck", "What you're hearing, or any song by name."),
+            ("Build a set from this song · What's next on the deck?", "Grow a set from what's playing; hear what's coming."),
         ]
     if available("sonos"):
         guide["Sonos → Grok agent"] = [
